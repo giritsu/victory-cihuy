@@ -63,26 +63,9 @@ pub(crate) fn wanted() -> bool {
 #[derive(Default)]
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
-    pending: Option<(u32, usize)>,
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
-    #[cfg(feature = "diagnostics")]
-    diag_calls: u64,
-    #[cfg(feature = "diagnostics")]
-    diag_ns: u64,
-    #[cfg(feature = "diagnostics")]
-    diag_handover_calls: u64,
-    #[cfg(feature = "diagnostics")]
-    diag_handover_ns: u64,
-}
-
-#[cfg(feature = "diagnostics")]
-static FRONT_DIAG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-#[cfg(feature = "diagnostics")]
-pub(crate) fn take_front_diag() -> [u64; 4] {
-    std::array::from_fn(|i| FRONT_DIAG[i].swap(0, Relaxed))
 }
 
 impl Drop for Front {
@@ -92,28 +75,9 @@ impl Drop for Front {
 }
 
 impl Front {
-    #[cfg(feature = "diagnostics")]
-    fn flush_diag(&mut self) {
-        if self.diag_calls != 0 {
-            FRONT_DIAG[0].fetch_add(std::mem::take(&mut self.diag_calls), Relaxed);
-        }
-        if self.diag_ns != 0 {
-            FRONT_DIAG[1].fetch_add(std::mem::take(&mut self.diag_ns), Relaxed);
-        }
-        if self.diag_handover_calls != 0 {
-            FRONT_DIAG[2].fetch_add(std::mem::take(&mut self.diag_handover_calls), Relaxed);
-        }
-        if self.diag_handover_ns != 0 {
-            FRONT_DIAG[3].fetch_add(std::mem::take(&mut self.diag_handover_ns), Relaxed);
-        }
-    }
-
     /// Lets go of the recording there is: one never submitted is not run any
     /// further.
     fn leave(&mut self) {
-        #[cfg(feature = "diagnostics")]
-        self.flush_diag();
-        self.pending = None;
         if let Some(recording) = self.recording.take()
             && !self.submitted
         {
@@ -124,73 +88,28 @@ impl Front {
 
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
-        #[cfg(feature = "diagnostics")]
-        let began = std::time::Instant::now();
         self.leave();
-        self.pending = Some((kind, pipeline as usize));
+        self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
-        if !pipeline.is_null() {
-            crate::pipeline::bound(pipeline);
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            self.diag_calls += 1;
-            self.diag_ns += began.elapsed().as_nanos() as u64;
-        }
-    }
-
-    #[inline]
-    fn ensure_recording(&mut self) -> bool {
-        if self.closed {
-            return false;
-        }
-        if self.recording.is_none() {
-            let Some((kind, pipeline)) = self.pending.take() else {
-                return false;
-            };
-            self.recording = Some(Arc::new(Recording::new(kind)));
-            self.words.push(RESET | (1u64 << 16));
-            self.words.push(pipeline as u64);
-        }
-        true
+        self.put(RESET, &[pipeline as u64]);
     }
 
     #[inline]
     fn put(&mut self, op: u64, args: &[u64]) {
-        #[cfg(feature = "diagnostics")]
-        let began = std::time::Instant::now();
-        if !self.ensure_recording() {
-            #[cfg(feature = "diagnostics")]
-            {
-                self.diag_calls += 1;
-                self.diag_ns += began.elapsed().as_nanos() as u64;
-            }
+        if self.closed || self.recording.is_none() {
             return;
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        let handed = self.words.len() >= CHUNK;
-        #[cfg(feature = "diagnostics")]
-        {
-            self.diag_calls += 1;
-            self.diag_ns += began.elapsed().as_nanos() as u64;
-        }
-        if handed {
+        if self.words.len() >= CHUNK {
             self.hand_over();
         }
     }
 
     /// [`Self::put`] of some words and then the bytes of some things.
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
-        #[cfg(feature = "diagnostics")]
-        let began = std::time::Instant::now();
-        if !self.ensure_recording() {
-            #[cfg(feature = "diagnostics")]
-            {
-                self.diag_calls += 1;
-                self.diag_ns += began.elapsed().as_nanos() as u64;
-            }
+        if self.closed || self.recording.is_none() {
             return;
         }
         let at = self.words.len();
@@ -206,20 +125,12 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        let handed = self.words.len() >= CHUNK;
-        #[cfg(feature = "diagnostics")]
-        {
-            self.diag_calls += 1;
-            self.diag_ns += began.elapsed().as_nanos() as u64;
-        }
-        if handed {
+        if self.words.len() >= CHUNK {
             self.hand_over();
         }
     }
 
     fn hand_over(&mut self) {
-        #[cfg(feature = "diagnostics")]
-        let began = std::time::Instant::now();
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
             return;
@@ -233,39 +144,19 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
+            recording.queued_at.store(micros_now(), Relaxed);
             held(&READY).push_back(recording.clone());
             WORK.notify_one();
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            let ns = began.elapsed().as_nanos() as u64;
-            self.diag_ns += ns;
-            self.diag_handover_calls += 1;
-            self.diag_handover_ns += ns;
-            self.flush_diag();
         }
     }
 
     fn close(&mut self) {
-        #[cfg(feature = "diagnostics")]
-        let began = std::time::Instant::now();
         if self.closed {
             return;
         }
-        if self.recording.is_some() {
-            self.put(CLOSE, &[]);
-            self.closed = true;
-            self.hand_over();
-        } else {
-            self.pending = None;
-            self.closed = true;
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            self.diag_calls += 1;
-            self.diag_ns += began.elapsed().as_nanos() as u64;
-            self.flush_diag();
-        }
+        self.put(CLOSE, &[]);
+        self.closed = true;
+        self.hand_over();
     }
 }
 
@@ -273,7 +164,167 @@ impl Front {
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Recordings the title submitted that wait to be translated, in the order
+/// it submitted them: taken before any in [`READY`] (`VICTORY_THIN_URGENT`,
+/// on; `0`: in the order their words came, as before). The submitting thread
+/// stands at the first of them; a list still being recorded can wait. (Kept
+/// under [`READY`]'s lock.)
+static URGENT: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+
+fn urgent_on() -> bool {
+    crate::toggled!("VICTORY_THIN_URGENT")
+}
+
+/// The title submitted `recording`: if it waits among [`READY`], it is
+/// translated before them.
+fn hurry(recording: &Arc<Recording>) {
+    if !urgent_on() {
+        return;
+    }
+    let mut ready = held(&READY);
+    if let Some(at) = ready.iter().position(|r| Arc::ptr_eq(r, recording))
+        && let Some(r) = ready.remove(at)
+    {
+        held(&URGENT).push_back(r);
+        HURRIED.fetch_add(1, Relaxed);
+    }
+}
+
+/// Recordings moved ahead since the last line ([`hurry`]).
+static HURRIED: AtomicU64 = AtomicU64::new(0);
+
+std::thread_local! {
+    /// This thread translates lists (one of [`start`]'s).
+    static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Its number from 1 among them ([`lane`]); 0 on every other thread.
+    static LANE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's number among those that translate lists, from 1; 0 for any
+/// other thread.
+#[inline]
+pub(crate) fn lane() -> usize {
+    LANE.get()
+}
+
+/// What a translating thread spends its time on besides translating, for the
+/// line ([`timed`]): making a texture's host copy, making a buffer's (or a
+/// window's), taking staging for an upload, waiting for new memory to be
+/// mapped (inside the others), waiting for the buffer maps' locks; and the
+/// locks it waited for ([`locked`]): a shard of a heap's queue of textures
+/// picked by index, a slot's (`Made`), the map of placed textures, the
+/// runtime's changes of mapping (a texture copied back); and read-back
+/// buffers made by the driver (it waits for the card's paging there).
+#[derive(Clone, Copy)]
+pub(crate) enum Cost {
+    Texture,
+    Buffer,
+    Staging,
+    Mapped,
+    Lock,
+    TextureQueue,
+    Slot,
+    Placed,
+    Mapping,
+    ReadBack,
+    Windows,
+}
+
+/// Per [`Cost`]: since the last line, times and microseconds, and the
+/// longest.
+static COSTS: [[AtomicU64; 3]; 11] = [const { [const { AtomicU64::new(0) }; 3] }; 11];
+
+/// `m` locked, the wait timed as `cost` on a translating thread when it is
+/// taken by another ([`timed`]; nothing is timed when it is free).
+#[inline]
+pub(crate) fn locked<T>(m: &Mutex<T>, cost: Cost) -> std::sync::MutexGuard<'_, T> {
+    match m.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _wait = timed(cost);
+            held(m)
+        }
+    }
+}
+
+/// Times the scope it lives in, on a translating thread only.
+pub(crate) struct Timed(Option<(Cost, std::time::Instant)>);
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        if let Some((cost, since)) = self.0 {
+            let us = since.elapsed().as_micros() as u64;
+            let c = &COSTS[cost as usize];
+            c[0].fetch_add(1, Relaxed);
+            c[1].fetch_add(us, Relaxed);
+            c[2].fetch_max(us, Relaxed);
+            if matches!(cost, Cost::Lock | Cost::TextureQueue | Cost::Slot | Cost::Placed | Cost::Mapping | Cost::Windows) {
+                WAITED.set(WAITED.get() + us);
+            }
+        }
+    }
+}
+
+std::thread_local! {
+    /// Microseconds this translating thread waited for the locks [`Timed`]
+    /// times, since it began: what of a list's time went to them
+    /// ([`LONGEST`]).
+    static WAITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`Timed`] for `cost`.
+#[inline]
+pub(crate) fn timed(cost: Cost) -> Timed {
+    Timed(TRANSLATOR.get().then(|| (cost, std::time::Instant::now())))
+}
+
+/// Whether this thread translates lists.
+#[inline]
+pub(crate) fn translating() -> bool {
+    TRANSLATOR.get()
+}
+
+/// Tests: this thread is taken for one that translates lists.
+#[cfg(test)]
+pub(crate) fn translate_here(on: bool) {
+    TRANSLATOR.set(on);
+}
+
+/// The costs' part of the line, per frame.
+fn costs_line(frames: f64) -> String {
+    const NAMES: [&str; 11] = [
+        "textures made",
+        "buffers made",
+        "staging",
+        "mapped waits (inside those)",
+        "title buffers map lock waits (shadow BUFFERS)",
+        "texture queue lock waits",
+        "slot lock waits",
+        "placed textures lock waits",
+        "mapping lock waits",
+        "read-back buffers made",
+        "windows map lock waits (shadow LOOSE)",
+    ];
+    let mut out = String::new();
+    for (name, c) in NAMES.iter().zip(&COSTS) {
+        let (n, us, most) = (c[0].swap(0, Relaxed), c[1].swap(0, Relaxed), c[2].swap(0, Relaxed));
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&format!(
+            "{name} {:.1} in {:.2} ms (longest {:.1} ms)",
+            n as f64 / frames,
+            us as f64 / 1000.0 / frames,
+            most as f64 / 1000.0
+        ));
+    }
+    out
+}
 static WORK: Condvar = Condvar::new();
+/// How long a translating thread waits for work before it lets go of what it
+/// holds and waits again.
+const IDLE: std::time::Duration = std::time::Duration::from_millis(250);
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
@@ -281,6 +332,23 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Since the last line: recordings the title submitted before they were
+/// translated, the microseconds they were late in all, the most of one: what
+/// the submitting thread can have stood waiting for us (the card's line
+/// counts it as the title not having submitted).
+static LATE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the overlay: [`STATS`] and [`LATE`] as they stand (the line takes
+/// them every second); `None` when the line is not made.
+pub(crate) fn peek() -> Option<([u64; 4], [u64; 3])> {
+    (wanted() && on()).then(|| (STATS.each_ref().map(|s| s.load(Relaxed)), LATE.each_ref().map(|s| s.load(Relaxed))))
+}
+/// The clock of [`Recording::submitted_at`].
+static EPOCH: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
+fn micros_now() -> u64 {
+    (EPOCH.elapsed().as_micros() as u64).max(1)
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -295,7 +363,53 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// When the title submitted it ([`micros_now`]; 0: not yet).
+    submitted_at: AtomicU64,
+    /// When it last went among the recordings waiting for a thread
+    /// ([`micros_now`]; 0: never), for [`QUEUED`].
+    queued_at: AtomicU64,
+    /// Microseconds its translation took so far, calls translated, and when
+    /// its first words began to be translated (0: not yet): [`LONGEST`].
+    busy: AtomicU64,
+    calls: AtomicU64,
+    began: AtomicU64,
+    /// Of that: draws, dispatches and indirect executions translated, and
+    /// microseconds its threads waited for locks meanwhile ([`WAITED`]).
+    work: AtomicU64,
+    waited: AtomicU64,
+    /// Claimed once by an R2 `SubmissionPrep` (prevents background inspection
+    /// if the same recording is ever submitted twice without reset).
+    prep_claimed: AtomicBool,
 }
+
+/// Since the last line, of the recordings translated to their end: the one
+/// that took longest to translate (microseconds on its threads, its calls,
+/// microseconds from its first words translated to its end), and how many
+/// took over [`LONG_LIST_US`]. A recording is translated by one thread at a
+/// time, in order: such a list is what the submitting thread waits for
+/// while the other threads have nothing to do.
+static LONGEST: Mutex<Longest> = Mutex::new(Longest { busy: 0, calls: 0, span: 0, work: 0, waited: 0, kind: 0 });
+
+/// What [`LONGEST`] keeps of a recording: microseconds translating, calls,
+/// microseconds from its first words to its end, draws and dispatches,
+/// microseconds waited for locks, and the kind of list (0 direct, 2 compute,
+/// 3 copy).
+#[derive(Clone, Copy, Default)]
+struct Longest {
+    busy: u64,
+    calls: u64,
+    span: u64,
+    work: u64,
+    waited: u64,
+    kind: u32,
+}
+static LONG_LISTS: AtomicU64 = AtomicU64::new(0);
+const LONG_LIST_US: u64 = 8_000;
+/// Since the last line: submitted recordings that waited for a thread
+/// (among [`READY`] or [`URGENT`] after their submission), the microseconds
+/// they waited in all, the most of one. Waits here are what more threads
+/// would take away; the rest of the lateness is translation itself.
+static QUEUED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 #[derive(Default)]
 struct Inner {
@@ -304,10 +418,15 @@ struct Inner {
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
+    /// The title needs the open back list for a synchronous host API call.
+    waiting_for_back: bool,
     /// The list of ours (0: none yet).
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+    /// Callbacks invoked once `closed` becomes true (used by R2 / M4 to detect
+    /// the exact instant all recordings of a submission finish translating).
+    on_done: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 impl Recording {
@@ -318,6 +437,70 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            submitted_at: AtomicU64::new(0),
+            queued_at: AtomicU64::new(0),
+            busy: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
+            began: AtomicU64::new(0),
+            work: AtomicU64::new(0),
+            waited: AtomicU64::new(0),
+            prep_claimed: AtomicBool::new(false),
+        }
+    }
+
+    /// Claims exclusive R2 background-planning ownership of this recording's
+    /// backing list (returns `false` if already claimed by an earlier submit).
+    pub(crate) fn claim_prep(&self) -> bool {
+        !self.prep_claimed.swap(true, AcqRel)
+    }
+
+    /// Registers `f` to run once this recording finishes translating (or runs
+    /// `f` immediately on the calling thread if it is already translated).
+    pub(crate) fn on_done(&self, f: impl FnOnce() + Send + 'static) {
+        if self.done.load(Acquire) {
+            f();
+            return;
+        }
+        let mut inner = held(&self.inner);
+        if self.done.load(Acquire) {
+            drop(inner);
+            f();
+            return;
+        }
+        inner.on_done.push(Box::new(f));
+    }
+
+    /// A thread took it to translate: how long it stood waiting for one
+    /// after it was submitted ([`QUEUED`]).
+    fn picked(&self) {
+        let submitted = self.submitted_at.load(Relaxed);
+        if submitted == 0 {
+            return;
+        }
+        let since = submitted.max(self.queued_at.load(Relaxed));
+        let waited = micros_now().saturating_sub(since);
+        QUEUED[0].fetch_add(1, Relaxed);
+        QUEUED[1].fetch_add(waited, Relaxed);
+        QUEUED[2].fetch_max(waited, Relaxed);
+    }
+
+    /// Translated to its end: noted for [`LONGEST`].
+    fn finished(&self) {
+        let busy = self.busy.load(Relaxed);
+        if busy > LONG_LIST_US {
+            LONG_LISTS.fetch_add(1, Relaxed);
+        }
+        let span = micros_now().saturating_sub(self.began.load(Relaxed));
+        let mut longest = held(&LONGEST);
+        if busy > longest.busy {
+            *longest = Longest {
+                busy,
+                calls: self.calls.load(Relaxed),
+                span,
+                work: self.work.load(Relaxed),
+                waited: self.waited.load(Relaxed),
+                kind: self.kind,
+            };
         }
     }
 
@@ -338,16 +521,6 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Returns the host-less back list shell to [`BACKS`] once its detached work
-    /// has been queued, so title `List` handles waiting for reuse hold no D3D12
-    /// command lists or allocators.
-    pub(crate) fn finish_back(&self) {
-        let back = std::mem::take(&mut held(&self.inner).back);
-        if back != 0 {
-            return_back(back);
-        }
-    }
-
     /// Translates what there is.
     fn run(&self) {
         loop {
@@ -355,6 +528,9 @@ impl Recording {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
+                    if inner.waiting_for_back {
+                        self.moved.notify_all();
+                    }
                     return;
                 };
                 if inner.back == 0 {
@@ -363,68 +539,43 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            if self.began.load(Relaxed) == 0 {
+                self.began.store(micros_now(), Relaxed);
+            }
+            let waited = WAITED.get();
+            let (calls, closed, work) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            self.work.fetch_add(work, Relaxed);
+            self.waited.fetch_add(WAITED.get().saturating_sub(waited), Relaxed);
+            let us = began.elapsed().as_micros() as u64;
             STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            STATS[1].fetch_add(us, Relaxed);
+            self.busy.fetch_add(us, Relaxed);
+            self.calls.fetch_add(calls, Relaxed);
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                let callbacks = std::mem::take(&mut inner.on_done);
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
+                for cb in callbacks {
+                    cb();
+                }
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
+                self.finished();
+                let at = self.submitted_at.load(Relaxed);
+                if at != 0 {
+                    let late = micros_now().saturating_sub(at);
+                    LATE[0].fetch_add(1, Relaxed);
+                    LATE[1].fetch_add(late, Relaxed);
+                    LATE[2].fetch_max(late, Relaxed);
+                }
                 crate::queue::line_moved();
             }
         }
-    }
-}
-
-fn backs_most_for(compact: bool, pressured: bool, critical: bool) -> usize {
-    if critical {
-        if compact { 128 } else { 128 }
-    } else if pressured {
-        if compact { 256 } else { 256 }
-    } else if compact {
-        256
-    } else {
-        512
-    }
-}
-
-fn backs_most() -> usize {
-    backs_most_for(
-        crate::residency::compact_host_ram(),
-        crate::residency::pressured(),
-        crate::residency::critical_commit(),
-    )
-}
-
-/// Releases cold pooled back lists when host or Shared GPU memory is pressured.
-pub(crate) fn trim_idle() {
-    let keep = backs_most();
-    let drained: Vec<usize> = {
-        let mut backs = held(&BACKS);
-        if backs.len() <= keep {
-            return;
-        }
-        let excess = backs.len() - keep;
-        backs.drain(..excess).collect()
-    };
-    for back in drained {
-        super::release_back(back as This);
-    }
-}
-
-fn return_back(back: usize) {
-    let mut backs = held(&BACKS);
-    if backs.len() < backs_most() {
-        backs.push(back);
-    } else {
-        drop(backs);
-        super::release_back(back as This);
     }
 }
 
@@ -434,13 +585,11 @@ impl Drop for Recording {
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
-                // Left in the middle: release rather than pooling un-detached state.
+                // Left in the middle.
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            // Any back still attached here was never unfolded/detached, so its state
-            // was not taken; release it instead of pooling a dirty HostList.
-            super::release_back(inner.back as This);
+            held(&BACKS).push(inner.back);
         }
     }
 }
@@ -460,7 +609,6 @@ fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
-        super::ensure_host(back as This);
         return back as This;
     }
     let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
@@ -469,31 +617,44 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
+    let default = if crate::residency::compact_host_ram() { 4usize } else { 8usize };
     let threads = std::env::var("VICTORY_THIN_THREADS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map_or(4, |n| (n.get() + 1) / 3)
-                .clamp(2, 8)
-        })
+        .unwrap_or(default)
         .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::register_worker("thin");
-            crate::cores::keep_many_on_fast_cores("victory-list");
+            crate::cores::translates();
             crate::queue::no_drain_here();
+            TRANSLATOR.set(true);
+            LANE.set(i + 1);
             loop {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
+                        // Submitted ones first ([`URGENT`], under the same lock).
+                        if let Some(r) = held(&URGENT).pop_front() {
+                            break r;
+                        }
                         match ready.pop_front() {
                             Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+                            None => {
+                                let (r, waited) = WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
+                                ready = r;
+                                // Nothing to do for a while: the copies this
+                                // thread holds (`crate::shadow::let_go_held`)
+                                // must not keep windows from going.
+                                if waited.timed_out() {
+                                    drop(ready);
+                                    crate::shadow::let_go_held();
+                                    ready = held(&READY);
+                                }
+                            }
                         }
                     }
                 };
+                recording.picked();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
@@ -517,7 +678,14 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
-            front.recording.clone()
+            let recording = front.recording.clone();
+            if let Some(r) = &recording
+                && !r.done()
+            {
+                r.submitted_at.store(micros_now(), Relaxed);
+                hurry(r);
+            }
+            recording
         })
         .collect()
 }
@@ -528,31 +696,58 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let late = [LATE[0].swap(0, Relaxed), LATE[1].swap(0, Relaxed), LATE[2].swap(0, Relaxed)];
+    let queued = [QUEUED[0].swap(0, Relaxed), QUEUED[1].swap(0, Relaxed), QUEUED[2].swap(0, Relaxed)];
+    let longest = std::mem::take(&mut *held(&LONGEST));
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; \
+         submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms, moved ahead (VICTORY_THIN_URGENT) {:.1}; \
+         of them waiting for a thread {:.1} ms in all, the longest {:.1} ms; the longest list since the last line {:.1} ms translating ({} calls, {} of them draws and dispatches, {:.1} ms waiting for locks, a {} list; {:.1} ms from its first words translated to its end), \
+         {:.2} lists over {} ms a frame; per-draw work found done (VICTORY_DRAW_MEMO): {}; \
+         on these threads (all of them, per frame): {}; {}; read backs given a buffer let go of before {} of {} since the start (VICTORY_READ_BACK_POOL), \
+         copies of textures back asked for during a change of mapping, not waited for, {} (VICTORY_TEXBACK_NOWAIT); \
+         since the start: textures' mapped bytes answered from what the thread kept {} of {} (VICTORY_MAPPED_CACHE), \
+         lists' maps of table entries taken from those of lists gone {}, kept {} (VICTORY_MEMO_ROOMS); \
+         big blocks taken from those kept {}, made {}, kept {}, given back {} (VICTORY_BIG_KEEP)",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
-        s[3]
+        s[3],
+        late[0] as f64 / frames,
+        late[1] as f64 / 1000.0 / frames,
+        late[2] as f64 / 1000.0,
+        HURRIED.swap(0, Relaxed) as f64 / frames,
+        queued[1] as f64 / 1000.0 / frames,
+        queued[2] as f64 / 1000.0,
+        longest.busy as f64 / 1000.0,
+        longest.calls,
+        longest.work,
+        longest.waited as f64 / 1000.0,
+        match longest.kind {
+            0 => "direct",
+            2 => "compute",
+            3 => "copy",
+            _ => "other",
+        },
+        longest.span as f64 / 1000.0,
+        LONG_LISTS.swap(0, Relaxed) as f64 / frames,
+        LONG_LIST_US / 1000,
+        crate::draw::memo_line(frames),
+        costs_line(frames),
+        crate::shadow::held_line(frames),
+        crate::host::READ_BACK_COUNTS[0].load(Relaxed),
+        crate::host::READ_BACK_COUNTS[0].load(Relaxed) + crate::host::READ_BACK_COUNTS[1].load(Relaxed),
+        crate::texback::AMID_CHANGE.load(Relaxed),
+        crate::texture::MAPPED_CACHE[0].load(Relaxed),
+        crate::texture::MAPPED_CACHE[0].load(Relaxed) + crate::texture::MAPPED_CACHE[1].load(Relaxed),
+        crate::draw::ROOM_COUNTS[0].load(Relaxed),
+        crate::draw::ROOM_COUNTS[1].load(Relaxed),
+        crate::bigalloc::KEPT_COUNTS[0].load(Relaxed),
+        crate::bigalloc::KEPT_COUNTS[1].load(Relaxed),
+        crate::bigalloc::KEPT_COUNTS[2].load(Relaxed),
+        crate::bigalloc::KEPT_COUNTS[3].load(Relaxed)
     );
-    #[cfg(feature = "diagnostics")]
-    {
-        let calls: [f64; THIN_CATS] = std::array::from_fn(|i| CAT_CALLS[i].swap(0, Relaxed) as f64 / frames);
-        let ms: [f64; THIN_CATS] = std::array::from_fn(|i| CAT_NS[i].swap(0, Relaxed) as f64 / 1e6 / frames);
-        tracing::info!(
-            "thin breakdown per frame (all threads): draws {:.1}ms ({:.0}), dispatches {:.1}ms ({:.0}), indirect {:.1}ms ({:.0}), tables/root {:.1}ms ({:.0}), pipeline {:.1}ms ({:.0}), barriers {:.1}ms ({:.0}), copies {:.1}ms ({:.0}), targets/clear {:.1}ms ({:.0}), other {:.1}ms ({:.0})",
-            ms[0], calls[0],
-            ms[1], calls[1],
-            ms[2], calls[2],
-            ms[3], calls[3],
-            ms[4], calls[4],
-            ms[5], calls[5],
-            ms[6], calls[6],
-            ms[7], calls[7],
-            ms[8], calls[8],
-        );
-    }
 }
 
 #[inline]
@@ -560,6 +755,31 @@ fn front<'a>(this: This) -> &'a mut Front {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time.
     unsafe { &mut (*this.cast_mut().cast::<List>()).thin }
+}
+
+/// Lets a host API record at the current position of the title's open list.
+/// The caller is the sole writer of this list until its API call returns.
+/// Only preceding chunks of this recording have to finish translation.
+pub(crate) fn for_external(this: This) -> Option<This> {
+    if this.is_null() {
+        return None;
+    }
+    if super::host_list(this).is_some() {
+        return Some(this);
+    }
+    let front = front(this);
+    if front.closed {
+        return None;
+    }
+    front.hand_over();
+    let recording = front.recording.as_ref()?;
+    let mut inner = held(&recording.inner);
+    if inner.scheduled {
+        inner.waiting_for_back = true;
+        inner = recording.moved.wait_while(inner, |i| i.scheduled).unwrap_or_else(|e| e.into_inner());
+        inner.waiting_for_back = false;
+    }
+    (inner.back != 0).then_some(inner.back as This)
 }
 
 /// An argument as a word.
@@ -640,7 +860,7 @@ plain! {
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
-    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
+    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u32, mask: u32, flags: u32);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
 }
@@ -716,16 +936,17 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
 extern "system" fn list_reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
     list_reset(this, allocator, pipeline)
 }
-extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
-    let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
+/// As [`super::allocate_upload`]: 32-bit size and alignment.
+extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let align = (alignment as usize).max(16);
+    let Some(len) = (size as usize).checked_add(align) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
     let front = front(this);
-    if !front.ensure_recording() {
+    if front.closed || front.recording.is_none() {
         return std::ptr::null_mut();
     }
     let Some(mut block) = Upload::new(len) else {
@@ -743,8 +964,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+/// `(count, carried)`, and with `VICTORY_PRECISE_BARRIERS=1` the groups and
+/// their barriers ([`super::groups::blobs`]); without them the translator
+/// drains.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // SAFETY: the title passes `count` groups, or null.
+    let blobs = if super::groups::on() { unsafe { super::groups::blobs(count, groups.cast()) } } else { None };
+    match blobs {
+        Some(blobs) => front(this).put_with(BARRIER_GROUPS, &[u64::from(count), 1], &blobs),
+        None => front(this).put(BARRIER_GROUPS, &[u64::from(count), 0]),
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -874,142 +1103,11 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
-#[cfg(feature = "diagnostics")]
-const THIN_CATS: usize = 9;
-#[cfg(feature = "diagnostics")]
-static CAT_CALLS: [AtomicU64; THIN_CATS] = [const { AtomicU64::new(0) }; THIN_CATS];
-#[cfg(feature = "diagnostics")]
-static CAT_NS: [AtomicU64; THIN_CATS] = [const { AtomicU64::new(0) }; THIN_CATS];
-
-#[cfg(feature = "diagnostics")]
-fn op_category(op: u64) -> usize {
-    const DRAW: u64 = Plain::DRAW as u64;
-    const DRAW_INDEXED: u64 = Plain::DRAW_INDEXED as u64;
-    const DISPATCH_MESH: u64 = Plain::DISPATCH_MESH as u64;
-    const DISPATCH_MESH_X: u64 = Plain::DISPATCH_MESH_X as u64;
-    const DISPATCH: u64 = Plain::DISPATCH as u64;
-    const DISPATCH_X: u64 = Plain::DISPATCH_X as u64;
-    const EXECUTE_INDIRECT: u64 = Plain::EXECUTE_INDIRECT as u64;
-    const COMPUTE_TABLE: u64 = Plain::COMPUTE_TABLE as u64;
-    const GRAPHICS_TABLE: u64 = Plain::GRAPHICS_TABLE as u64;
-    const COMPUTE_CONSTANT: u64 = Plain::COMPUTE_CONSTANT as u64;
-    const GRAPHICS_CONSTANT: u64 = Plain::GRAPHICS_CONSTANT as u64;
-    const COMPUTE_VIEW: u64 = Plain::COMPUTE_VIEW as u64;
-    const GRAPHICS_VIEW: u64 = Plain::GRAPHICS_VIEW as u64;
-    const SET_PIPELINE: u64 = Plain::SET_PIPELINE as u64;
-    const COPY_BUFFER: u64 = Plain::COPY_BUFFER as u64;
-    const COPY_RESOURCE: u64 = Plain::COPY_RESOURCE as u64;
-    const COPY_RESOURCE_X: u64 = Plain::COPY_RESOURCE_X as u64;
-    const COPY_MEMORY: u64 = Plain::COPY_MEMORY as u64;
-    const RESOLVE: u64 = Plain::RESOLVE as u64;
-    const SYNC: u64 = Plain::SYNC as u64;
-
-    match op {
-        DRAW | DRAW_INDEXED | DISPATCH_MESH | DISPATCH_MESH_X => 0,
-        DISPATCH | DISPATCH_X => 1,
-        EXECUTE_INDIRECT => 2,
-        COMPUTE_TABLE | GRAPHICS_TABLE | COMPUTE_CONSTANT | GRAPHICS_CONSTANT | COMPUTE_VIEW
-        | GRAPHICS_VIEW | COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS | HEAPS => 3,
-        SET_PIPELINE => 4,
-        BARRIER | BARRIER_GROUPS | SYNC => 5,
-        COPY_BUFFER | COPY_RESOURCE | COPY_RESOURCE_X | COPY_MEMORY | COPY_TEXTURE | RESOLVE => 6,
-        TARGETS | CLEAR_RTV | CLEAR_DSV => 7,
-        _ => 8,
-    }
-}
-
-fn translate_one(op: u64, list: This, w: &[u64]) -> bool {
-    if run_plain(op, list, w) {
-        return false;
-    }
-    let n = w.first().map_or(0, |&n| n as usize);
-    match op {
-        RESET => {
-            // (Only whether there is an allocator is looked at.)
-            let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-            super::reset(list, allocator, w[0] as This);
-        }
-        CLOSE => {
-            super::close(list);
-            return true;
-        }
-        BARRIER => {
-            super::barrier(list, n as u32, at_or(w, 1));
-        }
-        BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
-        VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-        SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
-        BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-        HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-        COMPUTE_CONSTANTS => {
-            state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-        }
-        GRAPHICS_CONSTANTS => {
-            state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-        }
-        INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
-        VERTEX_BUFFERS => {
-            let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-            state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-        }
-        TARGETS => {
-            let mut handles = [0u64; 8];
-            let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-            for (k, h) in handles.iter_mut().enumerate().take(n) {
-                if w[1] >> k & 1 != 0 {
-                    *h = place(k);
-                }
-            }
-            let depth = if w[2] != 0 { place(n) } else { 0 };
-            state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
-        }
-        CLEAR_RTV => {
-            super::clear_rtv(
-                list,
-                w[1..].as_ptr() as u64,
-                at_or(w, 1 + RECORD),
-                n as u32,
-                at(w, 1 + RECORD + 2, n),
-            );
-        }
-        CLEAR_DSV => {
-            super::clear_dsv(
-                list,
-                w[3..].as_ptr() as u64,
-                w[1] as u32,
-                Word::unword(w[2]),
-                (w[1] >> 32) as u8,
-                n as u32,
-                at(w, 3 + RECORD, n),
-            );
-        }
-        COPY_TEXTURE => {
-            let step = size_of::<CopyLocation>().div_ceil(8);
-            let boxed = (w[1] >> 32) as usize;
-            super::copy_texture_region(
-                list,
-                at_or(w, 2),
-                w[0] as u32,
-                (w[0] >> 32) as u32,
-                w[1] as u32,
-                at_or(w, 2 + step),
-                at(w, 2 + 2 * step, boxed),
-            );
-        }
-        _ => {}
-    }
-    false
-}
-
-/// Makes the calls of a stream on `list`: how many, and whether the last one
-/// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
-    let (mut i, mut calls, mut closed) = (0, 0, false);
+/// Makes the calls of a stream on `list`: how many, whether the last one
+/// closed it, and how many of them drew or dispatched. Once `left` says so only what must not be lost is done.
+fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, u64) {
+    let (mut i, mut calls, mut closed, mut work) = (0, 0, false, 0);
     let mut skip = left();
-    #[cfg(feature = "diagnostics")]
-    let mut cat_calls = [0u64; THIN_CATS];
-    #[cfg(feature = "diagnostics")]
-    let mut cat_ns = [0u64; THIN_CATS];
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -1018,43 +1116,116 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if calls % 64 == 0 {
             skip = left();
         }
-        #[cfg(feature = "diagnostics")]
-        let cmd_began = std::time::Instant::now();
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
-            #[cfg(feature = "diagnostics")]
-            {
-                cat_calls[8] += 1;
-                cat_ns[8] += cmd_began.elapsed().as_nanos() as u64;
-            }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if translate_one(op, list, w) {
-            closed = true;
+        work += u64::from(WORK_OPS.contains(&op));
+        if run_plain(op, list, w) {
+            continue;
         }
-        #[cfg(feature = "diagnostics")]
-        {
-            let cat = op_category(op);
-            cat_calls[cat] += 1;
-            cat_ns[cat] += cmd_began.elapsed().as_nanos() as u64;
+        let n = w.first().map_or(0, |&n| n as usize);
+        match op {
+            RESET => {
+                // (Only whether there is an allocator is looked at.)
+                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+                super::reset(list, allocator, w[0] as This);
+            }
+            CLOSE => {
+                super::close(list);
+                closed = true;
+            }
+            BARRIER => {
+                super::barrier(list, n as u32, at_or(w, 1));
+            }
+            BARRIER_GROUPS => {
+                let carried = w.get(1) == Some(&1);
+                let groups = if carried { super::groups::rebuild(n as u32, &w[2..]) } else { None };
+                let at = groups.as_ref().map_or(std::ptr::null(), |g| g.as_ptr().cast());
+                super::barrier_groups(list, n as u32, at);
+            }
+            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
+            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
+            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
+            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+            COMPUTE_CONSTANTS => {
+                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+            }
+            GRAPHICS_CONSTANTS => {
+                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+            }
+            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+            VERTEX_BUFFERS => {
+                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
+                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
+            }
+            TARGETS => {
+                let mut handles = [0u64; 8];
+                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                for (k, h) in handles.iter_mut().enumerate().take(n) {
+                    if w[1] >> k & 1 != 0 {
+                        *h = place(k);
+                    }
+                }
+                let depth = if w[2] != 0 { place(n) } else { 0 };
+                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+            }
+            CLEAR_RTV => {
+                super::clear_rtv(
+                    list,
+                    w[1..].as_ptr() as u64,
+                    at_or(w, 1 + RECORD),
+                    n as u32,
+                    at(w, 1 + RECORD + 2, n),
+                );
+            }
+            CLEAR_DSV => {
+                super::clear_dsv(
+                    list,
+                    w[3..].as_ptr() as u64,
+                    w[1] as u32,
+                    Word::unword(w[2]),
+                    (w[1] >> 32) as u8,
+                    n as u32,
+                    at(w, 3 + RECORD, n),
+                );
+            }
+            COPY_TEXTURE => {
+                let step = size_of::<CopyLocation>().div_ceil(8);
+                let boxed = (w[1] >> 32) as usize;
+                super::copy_texture_region(
+                    list,
+                    at_or(w, 2),
+                    w[0] as u32,
+                    (w[0] >> 32) as u32,
+                    w[1] as u32,
+                    at_or(w, 2 + step),
+                    at(w, 2 + 2 * step, boxed),
+                );
+            }
+            _ => {}
         }
     }
-    #[cfg(feature = "diagnostics")]
-    for idx in 0..THIN_CATS {
-        if cat_calls[idx] > 0 {
-            CAT_CALLS[idx].fetch_add(cat_calls[idx], Relaxed);
-            CAT_NS[idx].fetch_add(cat_ns[idx], Relaxed);
-        }
-    }
-    (calls, closed)
+    (calls, closed, work)
 }
+
+/// The calls that draw or dispatch ([`translate`]'s count of them).
+const WORK_OPS: [u64; 7] = [
+    Plain::DRAW as u64,
+    Plain::DRAW_INDEXED as u64,
+    Plain::DISPATCH as u64,
+    Plain::DISPATCH_X as u64,
+    Plain::DISPATCH_MESH as u64,
+    Plain::DISPATCH_MESH_X as u64,
+    Plain::EXECUTE_INDIRECT as u64,
+];
 
 /// The table of a list whose calls are written down: that of the others with
 /// the methods that record replaced (slots as in [`super::METHODS`]).
@@ -1177,44 +1348,43 @@ mod tests {
         let mut slot = [0x5256_5476u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let kept = record(slot.as_ptr() as u64);
         slot[1] = 99;
+        assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
     }
 
+    /// R2 / M4: `Recording::on_done` invokes immediately if already done, or
+    /// once translation completes; `claim_prep` succeeds at most once.
     #[test]
-    fn backs_cap_tightens_on_compact_ram_and_pressure() {
-        assert_eq!(backs_most_for(false, false, false), 512);
-        assert_eq!(backs_most_for(false, true, false), 256);
-        assert_eq!(backs_most_for(false, true, true), 128);
-        assert_eq!(backs_most_for(true, false, false), 256);
-        assert_eq!(backs_most_for(true, true, false), 256);
-        assert_eq!(backs_most_for(true, true, true), 128);
-    }
+    fn recording_on_done_and_claim_prep() {
+        let rec = Arc::new(Recording::new(0));
+        assert!(rec.claim_prep());
+        assert!(!rec.claim_prep(), "second claim on the same recording must fail");
 
-    #[test]
-    fn empty_reset_close_does_not_create_recording_or_schedule_work() {
-        let mut f = Front::default();
-        f.begin(0, std::ptr::null());
-        f.close();
-        assert!(f.recording.is_none());
-        assert!(f.pending.is_none());
-        assert!(f.words.is_empty());
-        assert!(f.closed);
+        let fired = Arc::new(AtomicU64::new(0));
+        let f1 = fired.clone();
+        rec.on_done(move || {
+            f1.fetch_add(1, Relaxed);
+        });
+        assert_eq!(fired.load(Relaxed), 0);
 
-        f.begin(0, std::ptr::null());
-        f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
-        assert!(f.recording.is_some());
-        assert!(f.pending.is_none());
-        assert_eq!(f.words[0], RESET | (1u64 << 16));
-        assert_eq!(f.words[2], Plain::DRAW as u64 | (4u64 << 16));
-        f.leave();
-    }
+        // Simulate translation completion.
+        let callbacks = {
+            let mut inner = held(&rec.inner);
+            inner.closed = true;
+            rec.done.store(true, Release);
+            std::mem::take(&mut inner.on_done)
+        };
+        for cb in callbacks {
+            cb();
+        }
+        assert_eq!(fired.load(Relaxed), 1);
 
-    #[test]
-    fn finish_back_is_safe_and_idempotent_when_empty() {
-        let recording = Recording::new(0);
-        recording.finish_back();
-        recording.finish_back();
-        assert!(recording.back().is_null());
+        // Registering after completion fires immediately on the caller thread.
+        let f2 = fired.clone();
+        rec.on_done(move || {
+            f2.fetch_add(10, Relaxed);
+        });
+        assert_eq!(fired.load(Relaxed), 11);
     }
 }

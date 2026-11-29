@@ -1859,7 +1859,7 @@ mod tests {
             event_handle: ev,
             notify_object: null_mut(),
         };
-        let mut act_pv = PropVariant {
+        let act_pv = PropVariant {
             vt: VT_BLOB,
             reserved: [0; 3],
             val1: std::mem::size_of::<SpatialAudioActivationParams>() as u64,

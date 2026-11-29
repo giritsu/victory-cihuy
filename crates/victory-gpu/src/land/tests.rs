@@ -148,6 +148,7 @@ fn only_what_a_fetch_behind_the_flight_brought_is_left_out() {
 /// out, wherever it begins and ends.
 #[test]
 fn a_piece_lands_what_the_card_wrote_in_its_parts() {
+    let _one = crate::watch::one_test_at_a_time();
     assert!(crate::safecopy::on());
     let title = Title::new(2 * BLOCK);
     let mut random = Random(5);
@@ -206,54 +207,10 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
         }
         assert!(held == expect_held, "round {round}");
         assert!(title.bytes()[from..from + len] == expect[..], "round {round}");
-        let again = crate::watch::writes(title.at, title.at + BLOCK, true).expect("a view");
-        let (_, written) = again;
+        // Told: a refresh from now on takes the block again.
+        let (_, written) = crate::watch::writes(title.at, title.at + BLOCK, true).expect("a view");
         let told = written.iter().any(|&(page, at)| page == title.at / BLOCK && at > asked);
         assert!(told || put == 0, "round {round}: {put} bytes, {written:?} after {asked}");
-    }
-}
-
-#[test]
-fn notes_extend_and_unguarded_direct_landings_note_pages() {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
-    assert!(crate::safecopy::on());
-    let title = Title::new(2 * BLOCK);
-    assert!(crate::watch::writes(title.at, title.at + BLOCK, true).is_some());
-    // SAFETY: plain private test buffer for unguarded direct merge.
-    let direct = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
-    assert_ne!(direct, 0);
-
-    let now_beside = vec![0xAAu8; 4096];
-    let mut held_beside = vec![0u8; 4096];
-    let now_direct = vec![0xBBu8; 4096];
-    let mut held_direct = vec![0u8; 4096];
-    let mut j1 = Notes::default();
-    let mut j2 = Notes::default();
-    // SAFETY: valid test views and private test allocations.
-    unsafe {
-        piece(title.at, now_beside.as_ptr(), held_beside.as_mut_ptr(), &[(0, 4096)], true, &mut j1, std::ptr::null());
-        piece(direct, now_direct.as_ptr(), held_direct.as_mut_ptr(), &[(0, 4096)], true, &mut j2, std::ptr::null());
-    }
-    let mut merged = Notes::default();
-    merged.extend(j1);
-    merged.extend(j2);
-    merged.flush();
-    assert!(crate::watch::landed_lately(title.at, 4096, 1));
-    assert!(crate::watch::landed_lately(direct, 4096, 1));
-
-    // SAFETY: test allocation cleanup.
-    unsafe { VirtualFree(direct as *mut _, 0, MEM_RELEASE) };
-}
-
-#[test]
-fn pool_handles_zero_one_two_and_large_counts_without_duplicates() {
-    let pool = Pool::new("victory-land", 4);
-    for count in [0usize, 1, 2, 7, 257] {
-        let seen: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
-        pool.each(count, &|i| {
-            seen[i].fetch_add(1, Ordering::Relaxed);
-        });
-        assert!(seen.iter().all(|c| c.load(Ordering::Relaxed) == 1), "count={count}");
     }
 }
 
@@ -262,6 +219,7 @@ fn pool_handles_zero_one_two_and_large_counts_without_duplicates() {
 /// takes the card's bytes (`take`) or not.
 #[test]
 fn a_piece_waits_for_a_change_of_mapping() {
+    let _one = crate::watch::one_test_at_a_time();
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
     assert!(crate::safecopy::on());
     // SAFETY: a reservation of ours, nothing of it committed.
@@ -301,6 +259,7 @@ fn a_piece_waits_for_a_change_of_mapping() {
 /// last of it (no note is lost).
 #[test]
 fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
+    let _one = crate::watch::one_test_at_a_time();
     assert!(crate::safecopy::on());
     const BLOCKS: usize = 24;
     const LEN: usize = BLOCKS * BLOCK;
@@ -337,7 +296,7 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
                     while !stop.load(Ordering::Relaxed) {
                         // Its own dwords, in every other block (in the rest
                         // only landings change anything).
-                        for i in (w..LEN / 4).step_by(4 * 97).filter(|i| i * 4 / BLOCK % 2 == 0) {
+                        for i in (w..LEN / 4).step_by(4 * 97).filter(|i| (i * 4 / BLOCK).is_multiple_of(2)) {
                             assert_eq!(dword(i).swap(value, Ordering::Relaxed), value - 1, "dword {i}: undone");
                         }
                         value += 1;
@@ -387,7 +346,7 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
         stop.store(true, Ordering::Relaxed);
         for (w, writer) in writers.into_iter().enumerate() {
             let last = writer.join().expect("nothing undone");
-            for i in (w..LEN / 4).step_by(4 * 97).filter(|i| i * 4 / BLOCK % 2 == 0) {
+            for i in (w..LEN / 4).step_by(4 * 97).filter(|i| (i * 4 / BLOCK).is_multiple_of(2)) {
                 assert_eq!(dword(i).load(Ordering::Relaxed), last);
             }
         }
@@ -405,6 +364,7 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
 #[test]
 #[ignore]
 fn what_landing_costs() {
+    let _one = crate::watch::one_test_at_a_time();
     assert!(crate::safecopy::on());
     const HEAP: usize = 2784 * BLOCK;
     const COUNT: usize = 1536;

@@ -251,6 +251,59 @@ impl<'a> Lower<'a> {
         (handle, byte, mapped)
     }
 
+    /// The 24 box words of a 128-byte node past its first 64 bytes (its
+    /// bytes 64-111), and whether their page has a copy (None for a node in
+    /// a host buffer). Goes on in another block.
+    ///
+    /// In title memory the second half is in the first half's page, and so
+    /// at 64 bytes on in the same copy, unless the node starts in the last
+    /// 64 bytes of a 64 KiB page: only then is the directory looked at
+    /// again and another copy's view taken (in a branch the lanes of a node
+    /// in one page skip). [`super::super::bvh_page_reuse`] off: always, as
+    /// before.
+    fn bvh_second_words(&mut self, at: NodeAt) -> (Vec<V>, Option<V>) {
+        let NodeAt::Memory { low, mapped, .. } = at else {
+            let second = self.bvh_second_half(at);
+            return (self.bvh_node_words(second, None, 0, 12), None);
+        };
+        if !super::super::bvh_page_reuse() {
+            let second = self.bvh_second_half(at);
+            let NodeAt::Memory { mapped, .. } = second else { unreachable!() };
+            return (self.bvh_node_words(second, None, 0, 12), Some(mapped));
+        }
+        // Read as if in the same page: right unless the node crosses into
+        // the next one, where these reads are replaced below (they stay in
+        // the view, or read zeros past its end).
+        let near = self.bvh_node_words(at, None, 64, 12);
+        let from = self.cur;
+        let (page, last) = (self.s.m.i32(0xFFFF), self.s.m.i32(0x1_0000 - 64));
+        let within = self.s.m.bin(from, Bin::And, low, page);
+        let crosses = self.s.m.cmp(from, pred::IUGE, within, last);
+        let (look, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(from, Term::CondBr(crosses, look, join));
+        self.cur = look;
+        let second = self.bvh_second_half(at);
+        let far = self.bvh_node_words(second, None, 0, 12);
+        let NodeAt::Memory { mapped: far_mapped, .. } = second else { unreachable!() };
+        let look_end = self.cur;
+        self.s.m.terminate(look_end, Term::Br(join));
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        let words = near
+            .iter()
+            .zip(&far)
+            .map(|(&n, &f)| {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, vec![(n, from), (f, look_end)]);
+                phi
+            })
+            .collect();
+        let i1t = self.s.m.type_of(mapped);
+        let there = self.s.m.phi(join, i1t);
+        self.s.m.set_phi(there, vec![(mapped, from), (far_mapped, look_end)]);
+        (words, Some(there))
+    }
+
     /// The second 64 bytes of a 128-byte node: in a page, and in a copy, of
     /// their own maybe. Goes on in another block.
     fn bvh_second_half(&mut self, at: NodeAt) -> NodeAt {
@@ -346,8 +399,8 @@ impl<'a> Lower<'a> {
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
         let mut words = self.bvh_node_words(at, None, 16, 12);
-        let second = self.bvh_second_half(at);
-        words.extend(self.bvh_node_words(second, None, 0, 12));
+        let (rest, second_mapped) = self.bvh_second_words(at);
+        words.extend(rest);
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
         // (The look for the second half goes on in another block.)
         let wide_block = self.cur;
@@ -378,8 +431,8 @@ impl<'a> Lower<'a> {
         // A page that is not there reads zeros, which are a child and a box:
         // no child of it is hit. (The last two boxes of a 128-byte node are in
         // its second half.)
-        let there = match (at, second) {
-            (NodeAt::Memory { mapped: first, .. }, NodeAt::Memory { mapped: last, .. }) => {
+        let there = match (at, second_mapped) {
+            (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
                 let i1t = self.s.m.type_of(first);
                 let mapped = self.s.m.phi(join, i1t);
                 self.s
