@@ -3,7 +3,8 @@
 #                        [-Output 720p|1080p|1440p|2k|4k|auto|<WxH>] [-RenderScale <0.5..1.0>]
 #                        [-Fsr3 quality|balanced|performance] [-Fsr4K <profile>] [-FsrVersion 3|3.1|4] [-FrameGen]
 #                        [-Panel] [-Borderless] [-Kbm] [-FpsCap 0|30|40|60]
-#                        [-RayTracing] [-NoRayTracing] [-SoftPages] [-NoSoftPages] [-Stream] [-Cbv] [-SkipBink]
+#                        [-RayTracing] [-NoRayTracing] [-SoftPages] [-NoSoftPages] [-Stream] [-NoStream] [-Cbv]
+#                        [-Quality default|perf|low] [-SkipBink]
 #                        [-DebugLayer] [-DredLight] [-MemoryMap] [-Warm] [-WarmAll] [-Shaders] [-Safe]
 #                        [-LogFile <path>] [-More @{...}]
 # Note: -Console series-x and -RayTracing (VICTORY_BVH_BUILDER=1) follow play-dev defaults; pass -NoRayTracing to disable RT.
@@ -27,7 +28,9 @@ param(
     [switch]$SoftPages,
     [switch]$NoSoftPages,
     [switch]$Stream,
+    [switch]$NoStream,
     [switch]$Cbv,
+    [ValidateSet('', 'default', 'perf', 'low')][string]$Quality = '',
     [switch]$SkipBink,
     [switch]$DebugLayer,
     [switch]$DredLight,
@@ -41,6 +44,12 @@ param(
 )
 
 if ($WarmAll) { $Warm = $true }
+if (-not $Safe) {
+    if (-not $NoStream) { $Stream = $true }
+    if (-not $NoSoftPages) { $SoftPages = $true }
+}
+if ($NoStream) { $Stream = $false }
+if ($NoSoftPages) { $SoftPages = $false }
 if (-not $LogFile) {
     $LogFile = Join-Path $env:LOCALAPPDATA "victory\dev-run-$Console-$Build.log"
 }
@@ -164,15 +173,21 @@ if ($Safe) {
     $settings.VICTORY_TITLE_PUMP_WAIT_US = '1500'
     $settings.VICTORY_TITLE_POLL_MID = '1'
 
-    # Tuned for 6C/12T CPU (avoid 12-thread oversubscription on 16 GB compact hosts).
-    $settings.VICTORY_THIN_THREADS = '4'
+    # Tuned for 6C/12T CPU (12 logical cores: give THIN/WIDE headroom without oversubscribing on 16 GB compact hosts).
+    $settings.VICTORY_THIN_THREADS = '8'
     $settings.VICTORY_LAND_THREADS = '4'
-    $settings.VICTORY_WIDE_THREADS = '4'
+    $settings.VICTORY_WIDE_THREADS = '6'
     $settings.VICTORY_VIEW_THREADS = '4'
     $settings.VICTORY_UNDER_THREADS = '4'
 }
 
 if ($Cbv) { $settings.VICTORY_PORT_CBV = '1' }
+
+if ($Quality -eq 'perf') {
+    $settings.VICTORY_TITLE_QUALITY = 'volumetricsQuality=1,volumetricsLightingQuality=0,scatteringVolumeQuality=0,waterQuality=1,waterLightingQuality=1,waterReflectionQuality=0,waterRefractionQuality=0,waterSimulationQuality=1,directionalShadowQuality=1,localShadowQuality=0,mirrorQuality=0,tessellation=1,decalQuality=1,hairQuality=1'
+} elseif ($Quality -eq 'low') {
+    $settings.VICTORY_TITLE_QUALITY = 'volumetricsQuality=0,volumetricsLightingQuality=0,scatteringVolumeQuality=0,waterQuality=0,waterLightingQuality=0,waterReflectionQuality=0,waterRefractionQuality=0,waterSimulationQuality=0,directionalShadowQuality=1,localShadowQuality=0,mirrorQuality=0,tessellation=0,decalQuality=0,hairQuality=0,lightingQuality=0,particleQuality=0,particleLightingQuality=0,terrainShadowQuality=0,treeQuality=0'
+}
 
 if ($SoftPages -and -not $NoSoftPages) {
     $settings.VICTORY_SOFT_PAGES = '1'
@@ -275,7 +290,7 @@ if ($Warm) {
             & $victory warm --used --jobs 6
         }
         $warmCode = $LASTEXITCODE
-        if (-not $GameDir) { exit $warmCode }
+        if (-not $Exe) { exit $warmCode }
         if ($warmCode -ne 0) {
             Write-Host "warning: victory warm returned exit code $warmCode"
         }
