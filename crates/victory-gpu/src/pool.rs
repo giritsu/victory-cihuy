@@ -92,7 +92,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // up to 64, 2 GB of blocks of 32 MiB) and one of staging buffers (of 8,
     // 512 MB); under the floor none, and none is made ahead ([`Ripe::now`]).
     if crate::commit::low() {
-        let pressed = crate::commit::pressed();
+        let pressed = crate::commit::pressed()
+            || (crate::residency::compact_host_ram() && crate::residency::critical_commit());
         let limit = if pressed { 0 } else { SPARE };
         SPARES.store(limit, Ordering::Relaxed);
         let tick = now();

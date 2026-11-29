@@ -514,9 +514,11 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    // Under the commit floor (`crate::commit`): the shortest, whatever free
-    // memory says.
-    if crate::commit::pressed() {
+    // Under the commit floor (`crate::commit`) or compact Shared GPU critical
+    // pressure: the shortest, whatever free memory says.
+    if crate::commit::pressed()
+        || (crate::residency::compact_host_ram() && crate::residency::critical_commit())
+    {
         return ram_idle_for(Some(0), false);
     }
     ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
@@ -4482,6 +4484,11 @@ mod send_stage;
 mod shot;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
+
+/// Whether submissions isolate card-bound staging updates in per-submission buffers.
+pub(crate) fn send_own() -> bool {
+    send::own()
+}
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -5212,7 +5219,7 @@ impl Host {
                         let sides: Vec<_> = dirty.iter().map(|(shadow, _)| shadow.card_sides()).collect();
                         let mut ranges: Vec<upq::Range<'_>> = Vec::new();
                         for ((shadow, rs), side) in dirty.iter().zip(&sides) {
-                            if let Some((staging, _, _)) = side {
+                            if let Some((Some(staging), _, _)) = side {
                                 ranges.extend(rs.iter().map(|&(a, b)| (&shadow.buffer, a as u64, *staging, (b - a) as u64)));
                             }
                         }
@@ -5225,7 +5232,9 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() && up.is_none() {
+                        if own.is_none() && up.is_none()
+                            && let Some(staging) = staging
+                        {
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }

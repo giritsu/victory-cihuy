@@ -140,9 +140,7 @@ pub(crate) fn low() -> bool {
 
 /// Under the floor: everything that can be made again goes ([`valve`]).
 pub(crate) fn pressed() -> bool {
-    on()
-        && (PRESSED.load(Relaxed)
-            || (crate::residency::compact_host_ram() && crate::residency::critical_commit()))
+    on() && PRESSED.load(Relaxed)
 }
 
 /// The longest a cache of the card's memory keeps something idle, in

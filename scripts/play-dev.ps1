@@ -118,7 +118,6 @@ $settings = @{
     VICTORY_POOL_BLOCK_MB        = '32'
     VICTORY_POOL_EVACUATE        = '1'
     VICTORY_POOL_REPACK          = '1'
-    VICTORY_WINDOW_KB            = '512'
     VICTORY_CARD_BUFFERS_MIN_KB  = '256'
     VICTORY_TEXTURE_STAGE_MS     = '12'
 }
