@@ -693,8 +693,15 @@ fn sweep() {
     });
     crate::residency::refresh(memory);
     if crate::residency::pressured() {
-        trim_spare_chunks();
+        let deep = deep_ram_pressure();
+        trim_spare_chunks(if deep { 0 } else { 16 << 20 });
+        if deep {
+            trim_upload_pool();
+        }
         if crate::residency::critical_commit() {
+            crate::shadow::trim_exact_pool();
+            trim_spare_chunks(0);
+            trim_upload_pool();
             trim_batch_buffers();
             preludes::trim(FINISHED.load(Ordering::Acquire));
         }
@@ -705,7 +712,9 @@ fn sweep() {
     // `crate::pool::room`.)
     crate::commit::sample();
     crate::commit::valve(|| {
-        trim_spare_chunks();
+        crate::shadow::trim_exact_pool();
+        trim_spare_chunks(0);
+        trim_upload_pool();
         trim_batch_buffers();
         preludes::trim(FINISHED.load(Ordering::Acquire));
     });
@@ -1528,7 +1537,7 @@ struct BatchBuf(ID3D12Resource);
 unsafe impl Send for BatchBuf {}
 
 static SPARE_BATCH: Mutex<Vec<BatchBuf>> = Mutex::new(Vec::new());
-const SPARE_BATCH_MAX: usize = 64;
+const SPARE_BATCH_MAX: usize = 160;
 
 fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
     let taken = {
@@ -1551,8 +1560,14 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
     if buffers.is_empty() {
         return;
     }
-    // (Under the commit's low line, `crate::commit`, the fewer.)
-    let limit = if keep_freed() && !crate::commit::low() { SPARE_BATCH_MAX } else { 16 };
+    // (Under the commit's low line, `crate::commit`, or deep RAM squeeze.)
+    let limit = if !keep_freed() || crate::commit::low() {
+        32
+    } else if deep_ram_pressure() {
+        64
+    } else {
+        SPARE_BATCH_MAX
+    };
     let mut overflow = Vec::new();
     {
         let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -1590,6 +1605,9 @@ fn trim_unneeded() {
     }
     upq::trim();
     send::trim();
+    if deep_ram_pressure() {
+        trim_upload_pool();
+    }
 }
 
 /// Lets go of the spare batch buffers (under the commit floor,
@@ -2463,16 +2481,34 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Lets go of the scratch chunks kept idle, when the system is short of
-/// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
-fn trim_spare_chunks() {
+/// True when physical/commit/shared headroom is deeply squeezed (< 256 MiB),
+/// e.g. during initial world load on 16 GB hosts: drain idle pools completely
+/// to avoid pagefile thrashing across the title's load watchdog.
+fn deep_ram_pressure() -> bool {
+    crate::residency::headroom().is_some_and(|h| h < 256 << 20)
+}
+
+/// Lets go of scratch chunks kept idle down to `keep_bytes` (`0`: everything),
+/// when the system is short of memory (`VICTORY_RESIDENCY=1`,
+/// [`crate::residency::pressured`]).
+fn trim_spare_chunks(keep_bytes: u64) {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
+        if spare.bytes <= keep_bytes {
             return;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        if keep_bytes == 0 {
+            spare.bytes = 0;
+            std::mem::take(&mut spare.kept)
+        } else {
+            let mut freed = Vec::new();
+            while spare.bytes > keep_bytes && !spare.kept.is_empty() {
+                let (chunk, size) = spare.kept.remove(0);
+                spare.bytes -= size;
+                freed.push((chunk, size));
+            }
+            freed
+        }
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -2481,6 +2517,122 @@ fn trim_spare_chunks() {
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
     drop(freed);
+}
+
+const UPLOAD_POOL_MIN: u64 = 4 << 10;
+const UPLOAD_POOL_MAX: u64 = 4 << 20;
+const UPLOAD_POOL_BUCKETS: usize = 11;
+const UPLOAD_POOL_BUDGET: u64 = 16 << 20;
+
+/// Power-of-two bucket index (`0..11`) and capacity (`4 KiB..=4 MiB`) for
+/// pooled [`HostList::upload`] buffers.
+fn upload_bucket(size: u64) -> Option<(usize, u64)> {
+    if size == 0 || size > UPLOAD_POOL_MAX {
+        return None;
+    }
+    let cap = size.max(UPLOAD_POOL_MIN).next_power_of_two();
+    let idx = (cap.trailing_zeros() - UPLOAD_POOL_MIN.trailing_zeros()) as usize;
+    Some((idx, cap))
+}
+
+struct UploadPool {
+    buckets: [Vec<Chunk>; UPLOAD_POOL_BUCKETS],
+    bytes: u64,
+}
+
+impl UploadPool {
+    const fn new() -> Self {
+        const EMPTY: Vec<Chunk> = Vec::new();
+        Self {
+            buckets: [EMPTY; UPLOAD_POOL_BUCKETS],
+            bytes: 0,
+        }
+    }
+}
+
+static SPARE_UPLOADS: Mutex<UploadPool> = Mutex::new(UploadPool::new());
+
+/// Takes a pooled upload buffer rounded up to power-of-two (`4 KiB..=4 MiB`),
+/// or allocates a new one (exact size if outside the pool range).
+fn take_upload(host: &Host, size: u64) -> Option<(Chunk, u64, bool)> {
+    if let Some((idx, cap)) = upload_bucket(size) {
+        {
+            let mut pool = SPARE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(chunk) = pool.buckets[idx].pop() {
+                pool.bytes -= cap;
+                return Some((chunk, cap, true));
+            }
+        }
+        let (buffer, data) = if card_steps::stage() > 1 {
+            host.later_shared_buffer(cap)?
+        } else {
+            host.upload_buffer(cap)?
+        };
+        name(&buffer, || format!("list upload {cap:#x}"));
+        return Some((
+            Chunk {
+                buffer,
+                data: data as usize,
+            },
+            cap,
+            true,
+        ));
+    }
+    let (buffer, data) = if card_steps::stage() > 1 {
+        host.later_shared_buffer(size)?
+    } else {
+        host.upload_buffer(size)?
+    };
+    name(&buffer, || format!("list upload {size:#x}"));
+    Some((
+        Chunk {
+            buffer,
+            data: data as usize,
+        },
+        size,
+        false,
+    ))
+}
+
+/// Returns finished [`HostList::upload`] buffers to [`SPARE_UPLOADS`] up to
+/// [`UPLOAD_POOL_BUDGET`], dropping any excess outside the lock.
+fn give_uploads(uploads: Vec<(Chunk, u64)>) {
+    if uploads.is_empty() {
+        return;
+    }
+    if crate::residency::critical_commit() || crate::commit::low() || deep_ram_pressure() {
+        drop(uploads);
+        return;
+    }
+    let budget = if crate::residency::pressured() { UPLOAD_POOL_BUDGET / 2 } else { UPLOAD_POOL_BUDGET };
+    let mut overflow = Vec::new();
+    {
+        let mut pool = SPARE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, cap) in uploads {
+            if let Some((idx, _)) = upload_bucket(cap)
+                && pool.bytes + cap <= budget
+            {
+                pool.bytes += cap;
+                pool.buckets[idx].push(chunk);
+            } else {
+                overflow.push(chunk);
+            }
+        }
+    }
+    drop(overflow);
+}
+
+/// Drops all idle buffers held in [`SPARE_UPLOADS`].
+fn trim_upload_pool() {
+    let drained: Vec<Vec<Chunk>> = {
+        let mut pool = SPARE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.bytes == 0 {
+            return;
+        }
+        pool.bytes = 0;
+        pool.buckets.iter_mut().map(std::mem::take).collect()
+    };
+    drop(drained);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -2761,6 +2913,7 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
+    pooled_uploads: Vec<(Chunk, u64)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -2822,6 +2975,15 @@ impl Deferred {
         self.uploads.push(buffer);
     }
 
+    /// Holds a pooled upload `chunk` (`size` bytes) until the list is reset,
+    /// then returns it to [`SPARE_UPLOADS`].
+    fn hold_pooled_upload(&mut self, chunk: Chunk, size: u64) {
+        ALIVE[6].fetch_add(1, Ordering::Relaxed);
+        ALIVE[7].fetch_add(size, Ordering::Relaxed);
+        self.upload_bytes += size;
+        self.pooled_uploads.push((chunk, size));
+    }
+
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
@@ -2833,8 +2995,9 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[6].fetch_sub((self.uploads.len() + self.pooled_uploads.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        give_uploads(std::mem::take(&mut self.pooled_uploads));
     }
 }
 
@@ -8254,6 +8417,7 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
+                && deferred.pooled_uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -8455,17 +8619,17 @@ impl HostList {
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
-    /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// A mapped upload buffer of at least `size` bytes, alive until the list
+    /// is reset (`SPARE_UPLOADS` pools power-of-two buffers up to 4 MiB).
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        // With [`card_steps`] the card may be the one that fills it. Only
-        // this list (sent after it is made) names it: no wait for its mapping
-        // (each streamed texture copy waited for one).
-        let (buffer, data) = if card_steps::stage() > 1 { host.later_shared_buffer(size)? } else { host.upload_buffer(size)? };
-        name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        let (chunk, alloc_size, pooled) = take_upload(host, size)?;
+        let buffer = chunk.buffer.clone();
+        let data = chunk.data as *mut u8;
+        if pooled {
+            self.deferred().hold_pooled_upload(chunk, alloc_size);
+        } else {
+            self.deferred().hold_upload(chunk.buffer, alloc_size);
+        }
         Some((buffer, data))
     }
 
@@ -13737,6 +13901,17 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::pillarbox((3840, 2160), (3754, 2112)), None);
         assert_eq!(super::pillarbox((3840, 2160), (2560, 1440)), None);
         assert_eq!(super::pillarbox((3840, 2160), (5120, 1440)), None);
+    }
+
+    #[test]
+    fn upload_bucket_rounds_to_power_of_two_and_bounds_range() {
+        use super::{UPLOAD_POOL_MAX, UPLOAD_POOL_MIN, upload_bucket};
+        assert_eq!(upload_bucket(0), None);
+        assert_eq!(upload_bucket(1), Some((0, UPLOAD_POOL_MIN)));
+        assert_eq!(upload_bucket(UPLOAD_POOL_MIN), Some((0, UPLOAD_POOL_MIN)));
+        assert_eq!(upload_bucket(UPLOAD_POOL_MIN + 1), Some((1, UPLOAD_POOL_MIN * 2)));
+        assert_eq!(upload_bucket(UPLOAD_POOL_MAX), Some((10, UPLOAD_POOL_MAX)));
+        assert_eq!(upload_bucket(UPLOAD_POOL_MAX + 1), None);
     }
 }
 

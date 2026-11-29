@@ -2451,8 +2451,8 @@ pub(crate) struct TextureShards {
 }
 
 impl TextureShards {
-    /// Shards when sharded: lines of their own, 16 of them.
-    const BITS: u32 = 4;
+    /// Shards when sharded: lines of their own, 64 of them.
+    const BITS: u32 = 6;
 
     fn new(queued: &std::sync::Arc<Queued>) -> TextureShards {
         Self::with_bits(queued, if crate::toggled!("VICTORY_TEXTURE_SHARDS") { Self::BITS } else { 0 })
