@@ -173,9 +173,9 @@ pub(crate) fn compact_host_ram() -> bool {
 fn next_pressure_for(was: bool, physical: u64, commit: u64, compact: bool) -> bool {
     if compact {
         if was {
-            physical < 512 * MIB || commit < 4 * GIB
+            physical < 640 * MIB || commit < 4 * GIB
         } else {
-            physical <= 256 * MIB || commit <= 3 * GIB
+            physical <= 384 * MIB || commit <= 3 * GIB
         }
     } else if was {
         physical < 5 * GIB || commit < 6 * GIB
@@ -343,10 +343,10 @@ mod tests {
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
 
-        assert!(!next_pressure_for(false, 512 * MIB, 5 * GIB, true));
-        assert!(next_pressure_for(false, 256 * MIB, 5 * GIB, true));
-        assert!(next_pressure_for(true, 400 * MIB, 5 * GIB, true));
-        assert!(!next_pressure_for(true, 512 * MIB, 4 * GIB, true));
+        assert!(!next_pressure_for(false, 640 * MIB, 5 * GIB, true));
+        assert!(next_pressure_for(false, 384 * MIB, 5 * GIB, true));
+        assert!(next_pressure_for(true, 512 * MIB, 5 * GIB, true));
+        assert!(!next_pressure_for(true, 640 * MIB, 4 * GIB, true));
     }
 
     #[test]

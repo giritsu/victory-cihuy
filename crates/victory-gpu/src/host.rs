@@ -695,6 +695,7 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
         if crate::residency::critical_commit() {
+            crate::shadow::trim_exact_pool();
             trim_batch_buffers();
             preludes::trim(FINISHED.load(Ordering::Acquire));
         }
@@ -705,6 +706,7 @@ fn sweep() {
     // `crate::pool::room`.)
     crate::commit::sample();
     crate::commit::valve(|| {
+        crate::shadow::trim_exact_pool();
         trim_spare_chunks();
         trim_batch_buffers();
         preludes::trim(FINISHED.load(Ordering::Acquire));

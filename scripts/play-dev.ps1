@@ -173,12 +173,15 @@ if ($Safe) {
     $settings.VICTORY_TITLE_PUMP_WAIT_US = '1500'
     $settings.VICTORY_TITLE_POLL_MID = '1'
 
-    # Tuned for 6C/12T CPU (12 logical cores: give THIN/WIDE headroom without oversubscribing on 16 GB compact hosts).
+    # Tuned for 6C/12T CPU (12 logical cores: keep full pipeline/upload pools for fast world load).
     $settings.VICTORY_THIN_THREADS = '8'
     $settings.VICTORY_LAND_THREADS = '4'
     $settings.VICTORY_WIDE_THREADS = '6'
     $settings.VICTORY_VIEW_THREADS = '4'
     $settings.VICTORY_UNDER_THREADS = '4'
+    $settings.VICTORY_INDIRECT_BATCH_WIDE = '1'
+    $settings.VICTORY_CLAMP_SCAN = '1'
+    $settings.VICTORY_JOIN_SEND = '1'
 }
 
 if ($Cbv) { $settings.VICTORY_PORT_CBV = '1' }
@@ -193,11 +196,6 @@ if ($SoftPages -and -not $NoSoftPages) {
     $settings.VICTORY_SOFT_PAGES = '1'
     $settings.VICTORY_SOFT_TITLE_MAPS = '2'
     $settings.VICTORY_SOFT_WRITE_PAGES = '1'
-    if (-not $Safe) {
-        $settings.VICTORY_INDIRECT_BATCH_WIDE = '1'
-        $settings.VICTORY_CLAMP_SCAN = '1'
-        $settings.VICTORY_JOIN_SEND = '1'
-    }
 }
 
 if ($Stream) {

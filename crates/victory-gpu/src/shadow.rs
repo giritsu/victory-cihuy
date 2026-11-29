@@ -3783,9 +3783,14 @@ pub(crate) fn let_go_idle() {
     let mut idle_frames: u64 = 4;
     let budget = window_budget();
     let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_ram());
-    if crate::residency::compact_host_ram() && crate::residency::critical_commit() {
-        idle_ms = idle_ms.min(500);
-        idle_frames = 2;
+    if crate::residency::compact_host_ram() {
+        if crate::residency::critical_commit() {
+            idle_ms = idle_ms.min(500);
+            idle_frames = 2;
+        } else if crate::residency::pressured() {
+            idle_ms = idle_ms.min(2_000);
+            idle_frames = 3;
+        }
     }
     // Under 4 GiB left (free memory or commit): what the translating threads'
     // caches of made views keep goes too, every 2 s at most, so the windows
@@ -3822,7 +3827,7 @@ pub(crate) fn let_go_idle() {
     let mut idle_ms = {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         let bytes = map.iter().filter(|(key, s)| own_key(key, s) && !s.mapped).map(|(_, s)| s.len).sum();
-        let many = if crate::residency::compact_host_ram() { 2048 << 20 } else { WINDOWS_MANY };
+        let many = if crate::residency::compact_host_ram() { 1536 << 20 } else { WINDOWS_MANY };
         window_idle_ms_with(idle_ms, bytes, window_idle_s(), many)
     };
     // (Free memory that asks for more than that goes unbounded, as before.)
@@ -3836,9 +3841,10 @@ pub(crate) fn let_go_idle() {
     // `LOOSE.write()` prevents stalling concurrent list translation threads.
     // (A window stands under its own key and its aliases, `window_reuse`:
     // looked at under its own, held by the map alone when only its keys
-    // hold it, and taken out under all of them.)
+    // hold it, and taken out under all of them. `s.mapped` windows live in
+    // local VRAM BAR and consume zero system RAM or WDDM Shared GPU memory.)
     let idle = |map: &BTreeMap<(u64, u64), Arc<Shadow>>, key: &(u64, u64), s: &Arc<Shadow>| {
-        crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, idle_frames) && held_by_map_alone(map, key, s)
+        !s.mapped && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, idle_frames) && held_by_map_alone(map, key, s)
     };
     {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
@@ -7402,13 +7408,88 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     Some(winner)
 }
 
-/// Copies of single buffer views' own bytes ([`exact`]), by (start,
-/// bytes), each with the asking that last took it; and the askings so far.
-#[allow(clippy::type_complexity)]
-static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+/// Smallest and largest buffer sizes recycled by the `exact` pool, and the
+/// total bytes kept idle there.
+const EXACT_POOL_MIN: u64 = 4 << 10;
+const EXACT_POOL_MAX: u64 = 256 << 10;
+const EXACT_POOL_BUDGET: u64 = 8 << 20;
 
-/// Since the last frame line: askings for such copies, and copies made.
-static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Rounds `len` to the power-of-two bucket size used by `exact`'s pool, or
+/// returns `None` when `len` is zero or exceeds `EXACT_POOL_MAX`.
+fn exact_bucket(len: u64) -> Option<u64> {
+    if len == 0 || len > EXACT_POOL_MAX {
+        return None;
+    }
+    Some(len.next_multiple_of(256).next_power_of_two().max(EXACT_POOL_MIN))
+}
+
+/// Idle shared D3D12 buffer held in the `exact` pool until reused or trimmed.
+struct PooledShared(ID3D12Resource, *mut u8);
+
+// SAFETY: D3D12 resources and persistently mapped shared-buffer pointers are
+// thread-safe to transfer between threads.
+unsafe impl Send for PooledShared {}
+
+/// State of single-view exact copies (`EXACT`): active map plus recycled pool.
+struct ExactState {
+    tick: u64,
+    #[allow(clippy::type_complexity)]
+    map: BTreeMap<(u64, u64), (Arc<Shadow>, u64, u64)>,
+    pool: BTreeMap<u64, Vec<PooledShared>>,
+    pool_bytes: u64,
+}
+
+impl ExactState {
+    const fn new() -> Self {
+        Self {
+            tick: 0,
+            map: BTreeMap::new(),
+            pool: BTreeMap::new(),
+            pool_bytes: 0,
+        }
+    }
+
+    fn push_pooled(&mut self, alloc_bytes: u64, shadow: &Arc<Shadow>) {
+        if alloc_bytes <= EXACT_POOL_MAX
+            && exact_bucket(shadow.len) == Some(alloc_bytes)
+            && !crate::residency::critical_commit()
+            && self.pool_bytes + alloc_bytes <= EXACT_POOL_BUDGET
+        {
+            self.pool
+                .entry(alloc_bytes)
+                .or_default()
+                .push(PooledShared(shadow.buffer.clone(), shadow.data));
+            self.pool_bytes += alloc_bytes;
+        }
+    }
+
+    fn evict_idle(&mut self, cutoff: u64, recycle: bool, dropped: &mut Vec<Arc<Shadow>>) {
+        let idle: Vec<(u64, u64)> = self
+            .map
+            .iter()
+            .filter_map(|(&k, (shadow, used, _))| {
+                (*used <= cutoff && Arc::strong_count(shadow) == 1 && crate::host::references(&shadow.buffer) == 1)
+                    .then_some(k)
+            })
+            .collect();
+        for k in idle {
+            if let Some((shadow, _, alloc_bytes)) = self.map.remove(&k) {
+                if recycle {
+                    self.push_pooled(alloc_bytes, &shadow);
+                }
+                dropped.push(shadow);
+            }
+        }
+    }
+}
+
+/// Copies of single buffer views' own bytes ([`exact`]), by `(start, bytes)`,
+/// each with the asking tick and backing size, plus idle recycled buffers.
+static EXACT: Mutex<ExactState> = Mutex::new(ExactState::new());
+
+/// Since the last frame line: askings for such copies, newly created buffers,
+/// and pooled reuses.
+static EXACT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -7423,9 +7504,9 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 ///
 /// The copy is brought up to date and written back like any other (a list
 /// refreshes the copy its view's slot shows, `buffer_copy`). Kept by
-/// (start, bytes) for as long as a list or a slot holds it; of the others,
+/// `(start, bytes)` for as long as a list or a slot holds it; of the others,
 /// those not asked for lately go once there are many (ring positions
-/// change every frame).
+/// change every frame) and return small buffers to a capped pool.
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
@@ -7437,31 +7518,74 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let (tick, map) = &mut *guard;
-    *tick += 1;
-    let now = *tick;
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
-        *used = now;
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Some(shadow.clone());
-    }
-    if map.len() >= MANY {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
-        });
-    }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    let mut to_drop = Vec::new();
+    let pooled = {
+        let mut state = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        state.tick += 1;
+        let now = state.tick;
+        if let Some((shadow, used, _)) = state.map.get_mut(&(address, len)) {
+            *used = now;
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            return Some(shadow.clone());
+        }
+        let alloc_bytes = exact_bucket(len).unwrap_or_else(|| len.next_multiple_of(256));
+        if state.map.len() >= MANY {
+            state.evict_idle(now.saturating_sub(LATELY), true, &mut to_drop);
+        } else if state.map.len() >= 32 && state.pool.get(&alloc_bytes).is_none_or(Vec::is_empty) {
+            state.evict_idle(now.saturating_sub(32), true, &mut to_drop);
+        }
+        let popped = state.pool.get_mut(&alloc_bytes).and_then(Vec::pop);
+        if popped.is_some() {
+            state.pool_bytes -= alloc_bytes;
+        }
+        (alloc_bytes, popped)
+    };
+    drop(to_drop);
+    let (alloc_bytes, popped) = pooled;
+    let (buffer, data) = match popped {
+        Some(PooledShared(buffer, data)) => {
+            EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
+            (buffer, data)
+        }
+        None => {
+            let made = host()?.shared_buffer(alloc_bytes)?;
+            EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+            OWN_MADE.fetch_add(1, Ordering::Relaxed);
+            made
+        }
+    };
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    map.insert((address, len), (shadow.clone(), now));
-    EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
-    OWN_MADE.fetch_add(1, Ordering::Relaxed);
+    let mut state = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    let now = state.tick;
+    if let Some((existing, used, _)) = state.map.get_mut(&(address, len)) {
+        *used = now;
+        existing.used.store(crate::host::moment(), Ordering::Relaxed);
+        return Some(existing.clone());
+    }
+    state.map.insert((address, len), (shadow.clone(), now, alloc_bytes));
     Some(shadow)
+}
+
+/// Drops idle recycled buffers held in `EXACT`'s pool under memory pressure.
+pub(crate) fn trim_exact_pool() {
+    let mut drained_pool = Vec::new();
+    let mut dropped_shadows = Vec::new();
+    {
+        let mut state = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, mut bucket) in std::mem::take(&mut state.pool) {
+            drained_pool.append(&mut bucket);
+        }
+        state.pool_bytes = 0;
+        if crate::residency::critical_commit() {
+            let cutoff = state.tick.saturating_sub(64);
+            state.evict_idle(cutoff, false, &mut dropped_shadows);
+        }
+    }
+    drop(dropped_shadows);
+    drop(drained_pool);
 }
 
 /// Copies of single views' bytes made since the start.
@@ -7471,24 +7595,26 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
 /// Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
-    let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
+    let [asked, made, reused] = [0, 1, 2].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
     }
-    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).map.len();
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
-         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
+         {:.1} asked for per frame, {:.1} new + {:.1} pooled copies per frame, {kept} kept",
         asked as f64 / frames,
-        made as f64 / frames
+        made as f64 / frames,
+        reused as f64 / frames
     );
 }
 
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, trimmed, window_card_most_for, window_mapped_most_for, window_of, window_victims,
+        EXACT_POOL_BUDGET, EXACT_POOL_MAX, EXACT_POOL_MIN, WINDOW, cover, default_card_limits_mb,
+        exact_bucket, grid, holder, longest_tail, resolve_card_limits, tail_of, trimmed,
+        window_card_most_for, window_mapped_most_for, window_of, window_victims,
     };
 
     #[test]
@@ -7564,6 +7690,17 @@ mod window_tests {
         assert_eq!(window_card_most_for(None, false, true, true, false, Some(16 * GIB)), 0);
         assert_eq!(window_card_most_for(Some(0), true, true, true, false, Some(16 * GIB)), 0);
         assert_eq!(window_card_most_for(Some(512), false, false, false, true, None), 512 * MIB);
+    }
+
+    #[test]
+    fn exact_bucket_rounds_to_power_of_two_and_bounds_budget() {
+        assert_eq!(exact_bucket(0), None);
+        assert_eq!(exact_bucket(256), Some(EXACT_POOL_MIN));
+        assert_eq!(exact_bucket(4096), Some(4096));
+        assert_eq!(exact_bucket(4097), Some(8192));
+        assert_eq!(exact_bucket(EXACT_POOL_MAX), Some(EXACT_POOL_MAX));
+        assert_eq!(exact_bucket(EXACT_POOL_MAX + 1), None);
+        assert_eq!(EXACT_POOL_BUDGET, 8 << 20);
     }
 
     /// An ask that may take any window takes the longest that holds all of
