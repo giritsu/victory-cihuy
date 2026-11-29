@@ -297,8 +297,8 @@ $resBanner = $resParts -join ', '
 Write-Host "Running [$Build] ($Console, $resBanner, RT=$($settings.ContainsKey('VICTORY_BVH_BUILDER'))) -> log: $LogFile"
 Write-Host "Cache: $($env:VICTORY_CACHE_DIR)"
 
-$stream = [System.IO.File]::Open($LogFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
-$writer = New-Object System.IO.StreamWriter($stream, [System.Text.UTF8Encoding]::new($false))
+$logStream = [System.IO.File]::Open($LogFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+$writer = New-Object System.IO.StreamWriter($logStream, [System.Text.UTF8Encoding]::new($false))
 $writer.AutoFlush = $true
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
@@ -319,7 +319,7 @@ try {
     $ErrorActionPreference = $prevEap
     Pop-Location
     $writer.Dispose()
-    $stream.Dispose()
+    $logStream.Dispose()
     foreach ($k in $settings.Keys) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
 }
 exit $code
