@@ -1,4 +1,4 @@
-# Local PC Progress & Input Reference (2026-11-28)
+# Local PC Progress & Input Reference (2026-11-29)
 
 Workstation-specific progress tracker for running VIctory cleanly and playably on Windows 11 + 16 GB RAM + AMD Radeon RX 7600 XT 16 GB.
 Chronological logs and deep technical notes live in [bug-journal.md](bug-journal.md) and [findings.md](findings.md).
@@ -8,18 +8,19 @@ Chronological logs and deep technical notes live in [bug-journal.md](bug-journal
 - **OS & Display:** Windows 11 x64 (`Build 26300`), 4K native (`3840x2160`), `--console series-x` / `--console series-s`
 - **CPU:** AMD Ryzen 5 5600 (6 Cores / 12 Threads, Zen 3, AVX2)
 - **RAM / Pagefile:** 16 GB physical RAM (`15.93 GB` usable) + 48–64 GB pagefile (Windows WDDM `NON_LOCAL` Shared GPU Memory hard-capped at `7,490 MiB`)
-- **GPU:** AMD Radeon RX 7600 XT (16 GB VRAM, RDNA 3, Adrenalin `26.11.2`, `views=2097152`, `raw_twins=true`, `mapped_card_memory=true` — Win11 `1536 MiB` BAR offload aktif)
-- **Runtime & Cache:** Windows 11 inbox `D3D12Core.dll` (`10.0.26100.9278` >= `614`), pre-compiled shader cache in `%LOCALAPPDATA%\VIctory\cache-pareto`
+- **GPU:** AMD Radeon RX 7600 XT (16 GB VRAM, RDNA 3, Adrenalin `26.11.2`, `views=2097152`, `raw_twins=true`, `mapped_card_memory=true` — Win11 `1,792 MiB` BAR offload aktif)
+- **Runtime & Cache:** Windows 11 inbox `D3D12Core.dll` (`10.0.26100.9278` >= `614`), `25,985 / 25,985` shader cache in `%LOCALAPPDATA%\VIctory\cache-pareto` + `3,232` pre-warmed AMD DxcCache pipelines
 
 ## Overall & Per-Subsystem Progress
 
 | Area | Progress | Current State |
 |---|---|---|
-| **Boot, Loader, Win11 D3D12 & Shader Cache** | **96%** | Boots cleanly on Windows 11 inbox `D3D12Core.dll` (`2,006–2,161` pre-warmed pipelines, shader cache in `%LOCALAPPDATA%\VIctory\cache-pareto`). |
-| **Visual & Rendering Core (RDNA 3)** | **88%** | **0 blackscreen**, **0 error**, **`0.0 null`** raw buffer twins di 100% world frame (Series X & Series S); HUD baru (`540x354` dark telemetry panel + frametime sparkline, `F3` toggle) aktif di `release` & `diag`. |
-| **Input & Controls (XInput + Keyboard Stand-in)** | **85%** | XInput pads (slots 0–3, low/high rumble), merged `VICTORY_ONE_PAD=1` mode, full keyboard-to-pad mapping, and `F3` performance panel toggle; trigger rumble and mouse-to-camera mapping not yet implemented. |
-| **16 GB RAM / WDDM Shared GPU Stability** | **96%** | **Clean Win11 4K (`166130e` / `9319737`):** VRAM `10.99 / 15.56 GB` (`max 11.65 GB`), Shared GPU `4.34 / 7.49 GB` (`max 5.10 GB`), `0` runtime errors, `0` pressure toggles. |
-| **FPS Performance (Fresh Win11 Optimization Track)** | **75%** | **Pass #2 (`0d16d58`) verified live (`Series S diag` `n=90` / `Series X diag` `n=89`, 0 error / `0.00 null`):** `Series S` jumped to **`11.30 FPS` med** (`avg 14.03`, `9k+ 10.10`, `max 29.70`), `listed_slot 53.6 ms`, `VICTORY_THIN 268.1 ms`; `Series X` clean `listed_slot 57.8 -> 51.4 ms` (`max 13.2` before 16 GB paging). **Pass #3 built (two-phase refresh filter, `CheckMin` + 64-page scan + 4-slot `ranged`, LPT updates), pending live test.** |
+| **Boot, Loader, Win11 D3D12 & Shader Cache** | **99%** | `ReVIctory` (`ed2a9f1`) Wave 3: **`25,985 / 25,985` shader translated (`0` failed)** incl. 195 GS, 71 Mesh >32 KiB, Early-Z, `TextureCubeArray`; **`3,232` used pipelines pre-warmed (`0` failures)** into AMD DxcCache. |
+| **Audio & Video (Wave 1)** | **98%** | Audio DSP convolution (`dsp.rs` + `dsp/convolve.rs`: `mode=Auto max_ir_s=6.0`, reverb, TV & phone speakers) aktif + silent WASAPI fallback ([wasapi_null.rs](file:///d:/Codingan/victory-amd/crates/victory-hle/src/modules/audio/wasapi_null.rs)) + Bink & AVX2 BCPack. |
+| **Visuals, FSR 3.1/4 & Overlay (Wave 2)** | **94%** | **0 blackscreen / 0 error / 0 OOM / 0 VRAM eviction** di `4K Native` & `FSR 3.1 Performance` (`1080p->4K` via FidelityFX `3.1.6`); UI Scaleform tetap 1× proporsional; HUD `F3` + menu `F1` aktif di `release` & `diag`. |
+| **Renderer Ports, VRAM & Commit Policy (Wave 4)** | **97%** | Renderer Ports #1/#2 (`6 of 6` descriptor record stores patched)/#6/#7, `bake.rs`, `submit_merge.rs`, `constant_ring.rs`, `stream_limits.rs`/`stream_pump.rs`, `dstorage` (`oldest`+`wake=one`), & `vram.rs`+`commit.rs` aktif. |
+| **16 GB RAM / WDDM Shared GPU Stability** | **98%** | **Verified `67.2s` 4K & `66.1s` FSR 3.1 (`562de6e` / `6cb7519`):** `CardStaging::Ram` + `1,792 MiB` VRAM BAR offload + 4 MiB loose grid + compact `send::SPARE`/`snapshots`/residency menahan Shared GPU di **`4.5–4.7 GiB / 7,490 MiB`** (**`0` OOM / `0` crash**). |
+| **Input & Controls (`-Kbm` / GameInput / XInput)** | **95%** | XInput pads (`VICTORY_ONE_PAD=1`), keyboard stand-in (`VICTORY_KEYS`), GTA native keyboard+mouse mode (`-Kbm` / `VICTORY_KBM_GTA=1`), `F1` in-game settings overlay, & `F3` HUD toggle. |
 
 ## Optimization Passes Summary (Pass 1–8)
 
@@ -91,10 +92,34 @@ Target utama `Series S release -Panel -NoRayTracing`: median `>= 20 FPS`, `p10 >
 | **Pass 7** | *(reverted)* | `CheckMinMax` (`<=2048` pages) & bulk 256 KiB `safecopy` diff-copy ([watch.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/watch.rs), [shadow.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/shadow.rs), [host.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/host.rs)) | `need-full` `870 -> 473` & `card sent` `37.7 -> 30.0 MB`, namun `ranged-hit` anjlok `2018 -> 60`, `update` naik `45.4 -> 81.2 ms`, `VICTORY_THIN` `249 -> 325 ms`, & `release` turun `9.95 -> 9.70 FPS` (`p10 8.00 -> 6.30`) → **di-revert `crates/` ke `aed81e1` (`2793754`)**. |
 | **Pass 8 & Stop Bersih (`2793754`)** | *(reverted)* | `SHADER_HEAPS_LO/HI`, `SHAPE_TLS`, per-`HostTexture view_gen` (`tex_clr_epoch -> 0.0`), skip `twins` `!record_slot_meta`, 16-slot `CopyBatch`, `table_records`, & batched `direct` `lv_misses` ([descriptor.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/descriptor.rs), [resource.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/resource.rs), [descriptor/host.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/descriptor/host.rs), [draw.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/draw.rs), [host.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/host.rs)) | `tex clr epoch` turun **`5.2 -> 0.0`** (`tex miss 1,360 -> 58`), `listed_slot 76.1 -> 70.5 ms`, visual 4K normal (`0` error / `0.00` null), namun alokasi `Vec` (`hash 5.6 -> 7.6 ms`, `direct 15.6 -> 17.8 ms`, `readable 17.6 -> 24.6 ms`) memicu regresi per bucket `release` (`4k-7k 10.85 -> 10.45`, `7k-9k 10.50 -> 10.10`, `9k+ 9.70 -> 9.10`, `ALL p10 7.90 -> 5.80`, `maxMs 769.3 ms`) → **di-revert `crates/` ke `2793754`**. Berhenti bersih di `2793754` setelah 3 pass Fase 2 non-progresif ([overnight-report.md](overnight-report.md)). |
 
-## Input & Hotkeys Reference
+## ReVIctory Waves 1–4 Full Integration & 16 GB RAM Hardening (`ed2a9f1` + `6cb7519`)
 
-- **XInput Gamepad (Controller Xbox):** Didukung otomatis di slot 0–3 termasuk motor getar (*low/high frequency rumble*). Secara default `VICTORY_ONE_PAD=1` menggabungkan controller + keyboard menjadi 1 gamepad agar tidak muncul layar *controller disconnected* (`VICTORY_ONE_PAD=0` memisahkan tiap slot).
-- **Keyboard Stand-in Gamepad** (aktif saat jendela game fokus, sumber: `crates/victory-hle/src/modules/gameinput.rs`):
+Integrasi penuh **Waves 1–4** dari [ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory/) (`ed2a9f1`) di atas branch `dev` (backup state lama tersimpan di branch lokal `backup/dev-pre-revictory` = `de5e3ae`), mempertahankan seluruh fitur lokal (`wasapi_null.rs`, `shot.rs`, `VICTORY_KEYS`, `victory.toml`, `out/`, `docs/`) dan diperkeras agar aman di PC **16 GB RAM + 6C/12T**:
+
+| Komit | Perubahan Inti |
+|---|---|
+| `7bf18cf` | Sinkronisasi penuh Waves 1–4 (`dsp.rs`+`convolve.rs`, `bink.rs`, `bcpack/avx2.rs`, `fidelityfx.rs`, `framegen.rs`, `fsr_4k.rs`, `bin/fidelityfx-2.4.0`, `ambient.rs`, `overlay/` `F1`/`F3`, `gameinput.rs` `-Kbm`, 100% `victory-shader`, `bake.rs`, Renderer Ports #1/#2/#6/#7, `vram.rs`, `commit.rs`). |
+| `fdc4826` | Forward-port [wasapi_null.rs](file:///d:/Codingan/victory-amd/crates/victory-hle/src/modules/audio/wasapi_null.rs) dan [shot.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/host/shot.rs) (`VICTORY_SHOT_DIR`). |
+| `7ac6f99` | Hardening 16 GB RAM / 6C12T di `residency.rs` (auto-on `<= 18 GiB`, WDDM `NON_LOCAL` pressure/critical hysteresis, compact `prefetch_limit` `32`/`8 MiB`), `commit.rs`, `host.rs`, `draw.rs`, worker pools `4` thread ([play-dev.ps1](file:///d:/Codingan/victory-amd/scripts/play-dev.ps1)), fix `warm_bad.rs`, dan launcher [Play-Wadaw.cmd](file:///d:/Codingan/victory-amd/out/Play-Wadaw.cmd). |
+| `f4713e9` | Aktifkan `VICTORY_KEYS` di build `release` dan `[Console]::Out.WriteLine` di [play-dev.ps1](file:///d:/Codingan/victory-amd/scripts/play-dev.ps1). |
+| `562de6e` | **Fix krusial OOM `0x8007000E` (`NON_LOCAL` `7,490 MiB` cap) di [shadow.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/shadow.rs), [host.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/host.rs), [send.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/host/send.rs), [commit.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/commit.rs), [pool.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/pool.rs):** port `CardStaging::Ram`, auto `1,792 MiB` VRAM BAR loose-window offload (`window_mapped_most_for`), 4 MiB loose grid default, batas `256 MiB` `send::SPARE`, `128 MiB` snapshot pool, & `2048 MiB` compact `let_go_idle` threshold. |
+| `6cb7519` | Tambah `VICTORY_COUNT_OCCLUDED=1` opt-in di [host.rs](file:///d:/Codingan/victory-amd/crates/victory-gpu/src/host.rs) agar telemetri FPS & HUD tetap tercatat saat desktop terkunci (`DXGI_STATUS_OCCLUDED`). |
+
+### Verifikasi Live `Series X release` Walk-Far (`-Panel -NoRayTracing -SkipBink`)
+
+| Profil Uji | Log & Screenshots | Draws / Frame | FPS Med / Avg | `p10` / `p90` / `maxMs` | Local VRAM Max | Shared GPU Max (`NON_LOCAL` `7,490 MiB`) | Status |
+|---|---|---|---|---|---|---|---|
+| **Baseline `2793754` (Pre-ReVIctory, 4K)** | [overnight-report.md](overnight-report.md) | `8,621` | **`9.95` / `10.03`** | `8.00` / `12.80` / `227.9 ms` | `11.2 GiB` | `3.8 GiB` | `0 ERROR`, `0` OOM, `0` evict |
+| **ReVIctory Waves 1–4 (`4K Native`, `67.2s`)** | [run.log](file:///d:/Codingan/victory-amd/out/revictory-verify/release-4k/run.log) · [shot-1.png](file:///d:/Codingan/victory-amd/out/revictory-verify/release-4k/shot-1.png) .. [shot-4.png](file:///d:/Codingan/victory-amd/out/revictory-verify/release-4k/shot-4.png) | `10,824` (`9k+`: `11,658`) | **`8.80` / `8.05`** (`9k+`: `8.60`) | `3.10` / `9.90` / `520.6 ms` (HUD `9–11 FPS`) | **`11,479 MiB`** (`78%`) | **`4,606 MiB`** (`61.5%`) | **`0 ERROR`**, **`0 OOM`**, **`0` evict**, Audio DSP + `6/6` ports |
+| **ReVIctory Waves 1–4 (`-Fsr3 performance` `1080p->4K`, `66.1s`)** | [run.log](file:///d:/Codingan/victory-amd/out/revictory-verify/release-fsr3-perf/run.log) · [shot-1.png](file:///d:/Codingan/victory-amd/out/revictory-verify/release-fsr3-perf/shot-1.png) .. [shot-4.png](file:///d:/Codingan/victory-amd/out/revictory-verify/release-fsr3-perf/shot-4.png) | `10,049` (`9k+`: `11,430`) | **`9.50` / `8.67`** (`4k–7k`: `10.70`) | `5.80` / `11.30` / `233.7 ms` (GPU `25–57%`) | **`10,861 MiB`** (`70%`) | **`4,783 MiB`** (`63.9%`) | **`0 ERROR`**, **`0 OOM`**, **`0` evict**, FSR `3.1.6` (`3840x2160`) |
+
+> Catatan: Perbedaan FPS median vs baseline `2793754` terutama datang dari beban draw rata-rata lebih tinggi di walk-far baru (`10.8k` vs `8.6k` draws), aktifnya Audio DSP convolution (`28–29` stream `mode=Auto`), dan beberapa pipeline baru yang masih selesai dikompilasi (`1–12 compiling` di HUD); secara visual ke-8 screenshot `4K Native` dan `FSR 3.1 Performance` ter-render bersih, UI proporsional (1×), dan GPU busy turun signifikan di `FSR 3.1 Performance` (`68–92 ms` -> `40–63 ms`).
+
+## Input, Launcher & Hotkeys Reference
+
+- **Launcher 16 GB RAM:** [out/Play-Wadaw.cmd](file:///d:/Codingan/victory-amd/out/Play-Wadaw.cmd) (menu mode 1–8 termasuk `-Fsr3 performance`, `-FrameGen`, `-RenderScale 0.5`, `-RayTracing`, `Series S`), [out/Play-Wadaw-Release-FSR3-Perf.cmd](file:///d:/Codingan/victory-amd/out/Play-Wadaw-Release-FSR3-Perf.cmd), dan [out/Play-Wadaw-Release-FSR3-Perf-FG.cmd](file:///d:/Codingan/victory-amd/out/Play-Wadaw-Release-FSR3-Perf-FG.cmd).
+- **XInput Gamepad (Controller Xbox) & GTA Native `-Kbm`:** Mendukung slot 0–3 + rumble (`VICTORY_ONE_PAD=1`), atau mode keyboard+mouse GTA penuh dengan flag `-Kbm` (`VICTORY_KBM_GTA=1`).
+- **Keyboard Stand-in Gamepad** (aktif saat jendela game fokus, sumber: [gameinput.rs](file:///d:/Codingan/victory-amd/crates/victory-hle/src/modules/gameinput.rs)):
 
 | Keyboard | Fungsi Pad |
 |---|---|
@@ -107,8 +132,7 @@ Target utama `Series S release -Panel -NoRayTracing`: median `>= 20 FPS`, `p10 >
 | `F` / `H` | `L3` / `R3` (*Left / Right Stick Click*) |
 | `Esc` / `Tab` | `Menu` / `View` |
 
-- **Keyboard Native & Mouse:** Keyboard juga diekspos sebagai device keyboard native ke `GameInput`, sedangkan **mouse belum di-mapping ke kamera/pad**.
-- **Hotkey VIctory:** `F3` untuk menampilkan/menyembunyikan panel performa (*overlay* FPS/memori) saat dijalankan dengan `-Panel` (`VICTORY_PANEL=1`).
+- **Hotkey VIctory:** `F1` untuk membuka menu pengaturan live in-game (FSR 3.1/4, Frame Generation, resolusi, KBM, Audio DSP), dan `F3` untuk menampilkan/menyembunyikan panel performa HUD (*overlay* FPS/memori) saat dijalankan dengan `-Panel` (`VICTORY_PANEL=1`).
 
 ## Next Milestones
 
