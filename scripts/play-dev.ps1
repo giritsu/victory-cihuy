@@ -128,7 +128,7 @@ if ($Build -eq 'diag') {
     $settings.VICTORY_D3D12_DRED = if ($DredLight) { 'light' } else { 'faults' }
     $settings.VICTORY_MEMORY_MAP = if ($MemoryMap) { '1' } else { '0' }
 } else {
-    $settings.VICTORY_LOG = 'warn,victory_gpu::fps=info'
+    $settings.VICTORY_LOG = 'warn,victory_gpu::host=info'
 }
 
 if ($Safe) {
@@ -313,7 +313,7 @@ try {
             [string]$_
         }
         $writer.WriteLine($line)
-        Write-Host $line
+        [Console]::Out.WriteLine($line)
     }
     $code = $LASTEXITCODE
 } finally {
