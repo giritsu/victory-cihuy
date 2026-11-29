@@ -64,6 +64,11 @@ in that order of size:
 - **Cube reflections too blurred, wrong materials**: DXIL's `Log` is base 2, and
   normalized buffer codes were one step off.
 - **Every ray missed**: the dispatch flag that says counts are threads, not groups.
+- **Mouths stood still**: a raw buffer's size read through a table made in dynamic slots
+  was 0 (since c556472), so ped skinning took every head to have no blendshapes. Lashes,
+  brow hair and eyes are other programs' and moved, which looked like a face whose mouth
+  alone was dead. `VICTORY_TABLE_SIZES` (on); shown on a recorded cutscene frame, not yet
+  in a run.
 
 ## Measured and not worth it
 
@@ -77,15 +82,20 @@ in that order of size:
   code, the two generations differ, and a Vulkan host layer ends at the same compiler. What
   is left to gain from shader code was guessed at under 1 ms.
 - An on-screen panel of numbers (`VICTORY_PANEL`): it helps finding where a frame goes but
-  costs some, so it is off and F3 shows it.
+  costs some, so it is off and F3 shows it. It is now egui's (`VICTORY_OVERLAY`), with a
+  menu on F1 that changes some switches while playing.
 
 ## What is next
 
 1. The preparing thread: split what one submission does over two threads in a row; ask
    for the next submission while this one is sent; view the card's own buffers where fills
-   copy them now.
+   copy them now. The first half is `VICTORY_SEND_STAGE=1` (`host/send_stage.rs`; off in the code, on in play.ps1): the
+   heaps' wait, the sends and the landed lists' reset on a thread of their own. Measured
+   on 2026-11-28, standing in the city, uncapped: the submitting thread 28.0 against 30.0 ms,
+   32.1 against 30.8 fps; its figures end the "preparing per frame" line.
 2. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
-   after fxceless c36971b2; not measured here yet), and the passes that run for nothing
+   after fxceless c36971b2, wins over `VICTORY_CARD_BUFFERS_MIN_MB`; not measured here
+   yet), and the passes that run for nothing
    without rays.
 3. Stalls: 270-660 s of a session were full of frames over 200 ms, almost all while new
    pipelines were made. `victory warm`, and a quarter of the workers for the slow ones.
@@ -109,33 +119,3 @@ each commit naming its source. In short:
 - Belobug: pipeline workers for screen passes, the ambient stand-in's idea, pipeline and
   constant buffer bookkeeping (romainhedouin).
 - ZJOU: render targets not set again; some shader corrections are being looked at.
-
-## Windows 10 + 16 GB RAM + RX 7600 XT 16 GB (2026-11-26)
-
-Local workstation telemetry (`Ryzen 5 5600` 6C/12T, 16 GB RAM + 32 GB pagefile, RX 7600 XT 16 GB VRAM, 1080p, `--console series-s`):
-
-### Platform constraints measured
-
-- **Windows 10 D3D12 inbox runtime lacks SM 6.6 dynamic resource flags (`0xC00`):** fixed by shipping Agility SDK `1.614.1` (`D3D12SDKVersion=614` + `.\D3D12\D3D12Core.dll` beside the binary).
-- **WDDM Shared GPU Memory hard cap (~7,490 MiB on 16 GB RAM):** expanding `C:\pagefile.sys` to 32 GB raises process commit headroom (~15–24 GB free) and prevents Rust heap aborts, **but does not raise WDDM `NON_LOCAL` budget** (fixed at 50% of physical RAM). Exhausting `NON_LOCAL` triggers `0x8007000E` (`E_OUTOFMEMORY`) on upload/shared buffers and command list closes even while ~2.8 GB of local VRAM remains free.
-- **`card memory the CPU maps supported=false` without BIOS ReBAR/SAM:** when `GPUUploadHeapSupported` is false, all loose windows remain in `NON_LOCAL` Shared GPU Memory rather than VRAM BAR.
-
-### Measured wins vs. regressions (16 GB RAM tuning)
-
-| Change tested | Outcome | Evidence (`dev-run.log`) |
-|---|---|---|
-| Disable `VICTORY_LEVELS_ON_DEMAND` default (`held_only()` active) + 16 MiB staging pool + 100 ms `NON_LOCAL` polling | **Major win** | Session runtime **~1 min -> ~7 min**; `texture_staging_mib` **2,104 MB -> 54 MB**; `changed=` texture re-uploads **4,001+ -> 142**. |
-| Unbounded `thin::BACKS` + `Front::recording` + `boxed()` bypassing `IDLE` | **Major leak & churn (fixed Pass 3–6)** | Caused `1,183` -> `849` `host lists alive` (`~1.5 GB` Shared GPU) and `153 host lists made/frame` (`339,267` total), `243,192` card buffers, and `206.6 s` of `MakeResident`/`mapped()` waits. Pass 5 (lazy `Front::recording`, `boxed -> fresh_list`, `8 MiB`/`500 ms` compact staging) cut startup lists **640 -> 23**, total lists **-92%**, card buffers **-78%**, `MakeResident`+`mapped()` **206.6 -> 89.6 s**, and staging blocks **352 -> 56 MB**, raising Pass 5 runtime to **6,584 frames / 8m01s** (**10.3–18.0 FPS** `diag`). Pass 6 raises `IDLE`/`BACKS` to `320/256` to cover the 222-list gameplay peak. |
-| Compact-RAM `window_kb=256` + `VICTORY_WINDOW_TAILS=1` | **Regression** | Created **6,408 overlapping windows** (`3,404 MB` covering `1,934 MB` = +1,470 MB pure duplication) and `34,682` window reallocations (`28,680 MB` churn). Reverting to `4 MiB` grid / tails off cut window count to **733–1,078**. |
-| `Card::staging` (`shared_buffer`) + loose windows in `NON_LOCAL` (Pass 6) | **Verified win (46 min)** | Moving `Card::staging` to `CardStaging::Ram` and offloading loose windows into free VRAM completed the **46-minute full main mission with 0 crashes**: Shared GPU held flat at **2,771–3,850 / 7,490 MB** (`3.6 GB` headroom), VRAM at **12.3–12.6 / 14.95 GB**. |
-| `32 MiB` scratch cap, false `3 GiB` RAM pressure, `Shape` filler words, & `2,560 MiB` VRAM crowding (Pass 7) | **Verified win (Series X)** | Live 7-min Series X `diag` run (**0 crashes**): `3,327` pre-warmed pipelines loaded (`made=1`), `0/frame` non-RT drops, `0.00` empty indirects, `UPLOAD_AHEAD` (`140,000` textures / `3,790 MB`, `1.1 ms`), `SHOW_AFTER` cut `1.24–1.33 -> 0.60–0.69` frames, `distinct views kept = 8,506`, Shared GPU **`4,157–5,166 / 7,490 MB`**, VRAM **`13,018–13,191 / 14,859 MB`**, and `MakeResident` cut to `40.9 s` (`~5.8 s/min` vs `~18.7 s/min` in Pass 6). Exposed `629.1–855.0/frame` null raw buffer views in `ListViews` (`make_listed`), 14 false pressure toggles (`435–510 MiB` phys), and `224 MB` Series X scratch peak. |
-| `ListViews` raw twin check (`staged(false, 1)`) + `512 MiB` compact phys floor (Pass 8) | **Verified win (Series X)** | Live Series X `diag` confirmed **`0.0 null`** raw buffer views (eliminating distant object flicker), `0` texture evictions (`0 let go 0 MB`), `544` upload buffers (`113,083` spare reuses), `0` gameplay pressure toggles, Shared GPU **`3,983 / 7,490 MB`**, VRAM **`11,512 / 14,781 MB`**, `diag` median **`10.5 FPS`** (`8.2–12.3`), GPU busy **`15.8 ms`**. |
-| `card_steps` per-slot overhead, `watch`/`pending` locks, `wide_each` overhead, & `PLACED_ORDER` (Pass 9) | **Mixed (`diag` 4 wins, 2 regressions)** | Series X `diag` confirmed `BEHIND_PLACED` waits **`15.8 -> 0.0 ms`**, `card_steps` **`9.8 -> 5.6–6.9 ms`**, guard waits **-70%**, Shared GPU `3,444 MB`; however, `MIN_KB=64` exceeded `1,024 MiB` (`144.7 MB/frame` CPU snapshots, `+35 ms/frame`) and `STORE_BESIDE` (`2.99M` no-op faults) + `5–6` threads/pool + `WIDE_SPIN=50` doubled kernel time (`51 -> 109 ms`) on 6C/12T (`diag` median `7.5 FPS`). |
-| Compact `1,536 MiB` card-buffer cap, `MIN_KB=256`, 4-thread pools, & `VICTORY_WRITE_SITES` (Pass 10) | **Built & tested (`116` passed)** | Restores `MIN_KB=256` with `1,536 MiB` cap (`shadow.rs`), re-balances pools to `4` threads (`WIDE_SPIN=0`), keeps `PLACED_ORDER=1` + `COPY_BESIDE=1`, wires `VICTORY_WRITE_SITES` into `%LOCALAPPDATA%\VIctory\cache-pareto\write-sites.txt`, and gates `STORE_BESIDE=1` behind `-LearnWriteSites`. |
-| Compact `8 MiB` / `500 ms` staging pool + mild-pressure scratch preservation | **Verified (Pass 5)** | Replaced `16 MiB` / `2,500 ms` staging pool (`352 MB` fragmented) and 250 ms scratch flushing: live Pass 5 telemetry confirmed staging pool blocks dropped **352 -> 56 MB**. |
-
-### Next steps on this PC
-
-1. **Optional one-time write-site capture (1–2 min):** run `.\scripts\play-dev.ps1 -GameDir '<path-to-game-dump>' -Build release -Console series-x -LearnWriteSites` to populate `write-sites.txt` in `cache-pareto` so hot no-op stores are patched at load (0 faults).
-2. **Benchmark Pass 10 live on Series X (`release` & `diag`):** run `-Build release -Console series-x -Panel` for pure FPS without Pass 9 regressions or `diag` logging overhead, and `-Safe` if isolating visual/stability issues.
-3. **Optional BIOS tuning:** enabling **Above 4G Decoding + Re-Size BAR / Smart Access Memory** on Ryzen 5 5600 / RX 7600 XT unlocks `D3D12_HEAP_TYPE_GPU_UPLOAD` (`mapped_card_memory=true`), letting `shadow.rs` map up to `1,536 MiB` of loose windows directly over PCIe BAR without a RAM mirror copy.

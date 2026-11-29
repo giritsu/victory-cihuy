@@ -108,10 +108,10 @@ const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads,
 
 /// The bytes of our buffer between reading and writing: what one submission
 /// may do this way (each place read once, however many fills take it).
-const BETWEEN: u64 = 8 << 20;
+const BETWEEN: u64 = 4 << 20;
 
 /// The most steps of a submission done this way.
-const MOST: usize = 32768;
+const MOST: usize = 12288;
 
 /// How a fill's bytes get where its list reads them, if the card brings
 /// them.
@@ -132,6 +132,16 @@ pub(super) struct Writer {
     from: usize,
     to: usize,
     copy: bool,
+}
+
+impl Writer {
+    pub(super) fn shadow(&self) -> Option<&Arc<Shadow>> {
+        self.shadow.as_ref()
+    }
+
+    pub(super) fn range(&self) -> (usize, usize) {
+        (self.from, self.to)
+    }
 }
 
 /// What `items` of the line write.
@@ -201,7 +211,6 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
                 .iter()
                 .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
             Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
-            Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
             _ => false,
         })
     })
@@ -263,23 +272,13 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         _ => Ok(()),
     };
     let mut taken = vec![false; does.len()];
-    let mut taken_count = 0usize;
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
-    let mut has_copies = false;
-    let mut has_placed = false;
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
-            Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => {
-                if matches!(*d, Does::Copy { .. }) {
-                    has_copies = true;
-                }
-                more.push(i);
-            }
-            Does::Copy { .. } => has_copies = true,
-            Does::Placed { .. } => has_placed = true,
+            Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
             _ => {}
         }
     }
@@ -289,79 +288,51 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
-            if !taken[i] {
-                taken[i] = true;
-                taken_count += 1;
-            }
+            taken[i] = true;
             if let Some((r, w)) = reads_writes(&does[i]) {
                 if w.0 < w.1 && meet(r, w) {
                     return Err("a copy onto itself");
                 }
-                if has_copies || has_placed {
-                    reads.push(r);
-                }
-                if w.0 < w.1 {
-                    writes.push(w);
-                }
+                reads.push(r);
+                writes.push(w);
             }
         }
-        if !reads.is_empty() {
-            join_ranges(&mut read, reads);
-        }
-        if !writes.is_empty() {
+        join_ranges(&mut read, reads);
+        if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken_count > MOST {
+        if taken.iter().filter(|t| **t).count() > MOST {
             return Err("too many steps depend on it");
         }
-        if !has_copies {
-            break;
-        }
-        if written.is_empty() {
-            for (i, d) in does.iter().enumerate() {
-                if !taken[i]
-                    && let Does::Copy { dst, len, .. } = *d
-                    && touched(&read, (dst, dst + len))
-                {
-                    more.push(i);
-                }
+        for (i, d) in does.iter().enumerate() {
+            // A fill that cannot be taken is looked at below.
+            if taken[i] || matches!(d, Does::Fill { to: false, .. }) {
+                continue;
             }
-        } else {
-            for (i, d) in does.iter().enumerate() {
-                // A fill that cannot be taken is looked at below.
-                if taken[i] || matches!(d, Does::Fill { to: false, .. }) {
-                    continue;
-                }
-                if let Some((r, w)) = reads_writes(d)
-                    && (touched(&written, r) || touched(&written, w) || touched(&read, w))
-                {
-                    more.push(i);
-                }
+            if let Some((r, w)) = reads_writes(d)
+                && (touched(&written, r) || touched(&written, w) || touched(&read, w))
+            {
+                more.push(i);
             }
         }
     }
     // A copy at its place in a list comes after what is done in front of all
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
-    if has_placed {
-        for (p, d) in does.iter().enumerate() {
-            if let Does::Placed { dst, src, len } = *d
-                && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
-            {
-                let (to, from) = ((dst, dst + len), (src, src + len));
-                let in_the_way = |i: usize| {
-                    reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
-                };
-                let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
-                *behind = found.map(|i| (p, i));
-                if !by_order || found.is_some() {
-                    return Err(BEHIND_PLACED);
-                }
+    for (p, d) in does.iter().enumerate() {
+        if let Does::Placed { dst, src, len } = *d
+            && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
+        {
+            let (to, from) = ((dst, dst + len), (src, src + len));
+            let in_the_way = |i: usize| {
+                reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
+            };
+            let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
+            *behind = found.map(|i| (p, i));
+            if !by_order || found.is_some() {
+                return Err(BEHIND_PLACED);
             }
         }
-    }
-    if written.is_empty() {
-        return Ok((0..does.len()).filter(|&i| taken[i]).map(|i| (i, 0)).collect());
     }
     let order: Vec<usize> = (0..does.len()).filter(|&i| taken[i]).collect();
     // What stays on the CPU and reads what an earlier taken copy writes
@@ -386,11 +357,16 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             _ => {}
         }
     }
+    Ok(dependency_levels(does, &order))
+}
+
+/// The original pairwise planner, also used for small or degenerate inputs.
+fn pairwise_levels(does: &[Does], order: &[usize]) -> Vec<(usize, u32)> {
     let mut out: Vec<(usize, u32)> = Vec::with_capacity(order.len());
     // The copies among them, which alone put others behind them or have to
     // stand behind others.
     let mut copies: Vec<usize> = Vec::new();
-    for &i in &order {
+    for &i in order {
         let Some((r, w)) = reads_writes(&does[i]) else {
             continue;
         };
@@ -398,22 +374,15 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let mut raise = |k: usize| {
+        let ahead: Box<dyn Iterator<Item = usize>> =
+            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
+        for k in ahead {
             let (j, at): (usize, u32) = out[k];
-            if let Some((jr, jw)) = reads_writes(&does[j])
-                && at >= level
-                && (meet(jw, r) || meet(jw, w) || meet(jr, w))
-            {
+            let Some((jr, jw)) = reads_writes(&does[j]) else {
+                continue;
+            };
+            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
                 level = at + 1;
-            }
-        };
-        if writes {
-            for k in 0..out.len() {
-                raise(k);
-            }
-        } else {
-            for &k in &copies {
-                raise(k);
             }
         }
         if writes {
@@ -421,7 +390,107 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         }
         out.push((i, level));
     }
-    Ok(out)
+    out
+}
+
+/// A range maximum index. Each cell represents a nonempty elementary
+/// address interval. A prior step records its level plus one, so zero
+/// means no dependency. Lazy tags retain updates covering whole nodes.
+struct LevelIndex {
+    size: usize,
+    max: Vec<u32>,
+    tag: Vec<u32>,
+}
+
+impl LevelIndex {
+    fn new(cells: usize) -> Self {
+        let size = cells.max(1).next_power_of_two();
+        Self { size, max: vec![0; 2 * size], tag: vec![0; 2 * size] }
+    }
+
+    fn raise(&mut self, from: usize, to: usize, value: u32) {
+        self.raise_at(1, 0, self.size, from, to, value);
+    }
+
+    fn raise_at(&mut self, node: usize, lo: usize, hi: usize, from: usize, to: usize, value: u32) {
+        if to <= lo || hi <= from {
+            return;
+        }
+        self.max[node] = self.max[node].max(value);
+        if from <= lo && hi <= to {
+            self.tag[node] = self.tag[node].max(value);
+            return;
+        }
+        let mid = (lo + hi) / 2;
+        self.raise_at(node * 2, lo, mid, from, to, value);
+        self.raise_at(node * 2 + 1, mid, hi, from, to, value);
+    }
+
+    fn query(&self, from: usize, to: usize) -> u32 {
+        self.query_at(1, 0, self.size, from, to)
+    }
+
+    fn query_at(&self, node: usize, lo: usize, hi: usize, from: usize, to: usize) -> u32 {
+        if to <= lo || hi <= from {
+            return 0;
+        }
+        if from <= lo && hi <= to {
+            return self.max[node];
+        }
+        let mid = (lo + hi) / 2;
+        self.tag[node].max(self.query_at(node * 2, lo, mid, from, to))
+            .max(self.query_at(node * 2 + 1, mid, hi, from, to))
+    }
+}
+
+/// Index earlier reads and writes separately. A fill waits for overlapping
+/// writes; a copy also waits for earlier reads of its destination. Query
+/// before inserting the current step, exactly as in the pairwise planner.
+fn indexed_levels(does: &[Does], order: &[usize]) -> Option<Vec<(usize, u32)>> {
+    let mut ends = Vec::with_capacity(order.len() * 4);
+    for &i in order {
+        let (r, w) = reads_writes(&does[i])?;
+        // The old overlap predicate has special behavior for empty ranges.
+        // Keep it unchanged rather than treating a point as an interval.
+        if r.0 >= r.1 || (w != (0, 0) && w.0 >= w.1) {
+            return None;
+        }
+        ends.extend([r.0, r.1]);
+        if w.0 < w.1 {
+            ends.extend([w.0, w.1]);
+        }
+    }
+    ends.sort_unstable();
+    ends.dedup();
+    let index = |a: usize| ends.binary_search(&a).expect("collected endpoint");
+    let mut reads = LevelIndex::new(ends.len().saturating_sub(1));
+    let mut writes = LevelIndex::new(ends.len().saturating_sub(1));
+    let mut out = Vec::with_capacity(order.len());
+    for &i in order {
+        let (r, w) = reads_writes(&does[i])?;
+        let (a, b) = (index(r.0), index(r.1));
+        let mut level = writes.query(a, b);
+        if w.0 < w.1 {
+            let (c, d) = (index(w.0), index(w.1));
+            level = level.max(writes.query(c, d)).max(reads.query(c, d));
+            writes.raise(c, d, level + 1);
+        }
+        reads.raise(a, b, level + 1);
+        out.push((i, level));
+    }
+    Some(out)
+}
+
+fn dependency_levels(does: &[Does], order: &[usize]) -> Vec<(usize, u32)> {
+    // The pairwise path is cheap for fill-only or small batches. Do not
+    // allocate two interval indexes unless there are many potential pairs.
+    let copies = order.iter().filter(|&&i| matches!(does[i], Does::Copy { len, .. } if len > 0)).count();
+    if order.len().saturating_mul(copies) >= 262_144
+        && let Some(levels) = indexed_levels(does, order)
+    {
+        return levels;
+    }
+    pairwise_levels(does, order)
 }
 
 /// Whether a refresh of `does` brings a host copy other than `shadow` up to
@@ -431,250 +500,6 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
         Does::Refresh { shadow: s, from: a, to: b } => s != shadow && meet((a, b), (from, to)),
         _ => false,
     })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum IntervalHit<T> {
-    One(T),
-    Conflict(&'static str),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct IndexedSpan<T> {
-    from: usize,
-    to: usize,
-    hit: IntervalHit<T>,
-}
-
-fn build_interval_spans<T: Clone + Eq + std::hash::Hash>(
-    writers: &[(usize, usize, Option<(T, u64, u64, bool)>)],
-) -> Vec<IndexedSpan<T>> {
-    #[derive(Clone, Copy)]
-    enum SweepEvent {
-        AddNone,
-        RemoveNone,
-        AddGood(usize),
-        RemoveGood(usize),
-        AddBad(usize),
-        RemoveBad(usize),
-    }
-
-    if writers.is_empty() {
-        return Vec::new();
-    }
-    let mut ids: std::collections::HashMap<T, usize> = std::collections::HashMap::new();
-    let mut unique: Vec<T> = Vec::new();
-    let mut events: Vec<(usize, SweepEvent)> = Vec::with_capacity(writers.len() * 2);
-    for (from, to, target) in writers {
-        if *from >= *to {
-            continue;
-        }
-        let Some((s, start, len, in_place)) = target else {
-            events.push((*from, SweepEvent::AddNone));
-            events.push((*to, SweepEvent::RemoveNone));
-            continue;
-        };
-        let id = match ids.get(s) {
-            Some(&id) => id,
-            None => {
-                let id = unique.len();
-                unique.push(s.clone());
-                ids.insert(s.clone(), id);
-                id
-            }
-        };
-        if *in_place {
-            events.push((*from, SweepEvent::AddBad(id)));
-            events.push((*to, SweepEvent::RemoveBad(id)));
-            continue;
-        }
-        let s0 = usize::try_from(*start).unwrap_or(usize::MAX);
-        let s1 = usize::try_from(start.saturating_add(*len)).unwrap_or(usize::MAX);
-        let g0 = (*from).max(s0).min(*to);
-        let g1 = (*to).min(s1).max(g0);
-        if *from < g0 {
-            events.push((*from, SweepEvent::AddBad(id)));
-            events.push((g0, SweepEvent::RemoveBad(id)));
-        }
-        if g0 < g1 {
-            events.push((g0, SweepEvent::AddGood(id)));
-            events.push((g1, SweepEvent::RemoveGood(id)));
-        }
-        if g1 < *to {
-            events.push((g1, SweepEvent::AddBad(id)));
-            events.push((*to, SweepEvent::RemoveBad(id)));
-        }
-    }
-    if events.is_empty() {
-        return Vec::new();
-    }
-    events.sort_unstable_by_key(|e| e.0);
-
-    let mut active_count = vec![0usize; unique.len()];
-    let mut bad_count = vec![0usize; unique.len()];
-    let mut none_count = 0usize;
-    let mut distinct_active = 0usize;
-    let mut active_id_sum = 0usize;
-    let mut spans: Vec<IndexedSpan<T>> = Vec::with_capacity(events.len() / 2);
-
-    let mut i = 0;
-    while i < events.len() {
-        let x = events[i].0;
-        while i < events.len() && events[i].0 == x {
-            match events[i].1 {
-                SweepEvent::AddNone => none_count += 1,
-                SweepEvent::RemoveNone => none_count -= 1,
-                SweepEvent::AddGood(id) => {
-                    if active_count[id] == 0 {
-                        distinct_active += 1;
-                        active_id_sum += id;
-                    }
-                    active_count[id] += 1;
-                }
-                SweepEvent::RemoveGood(id) => {
-                    active_count[id] -= 1;
-                    if active_count[id] == 0 {
-                        distinct_active -= 1;
-                        active_id_sum -= id;
-                    }
-                }
-                SweepEvent::AddBad(id) => {
-                    if active_count[id] == 0 {
-                        distinct_active += 1;
-                        active_id_sum += id;
-                    }
-                    active_count[id] += 1;
-                    bad_count[id] += 1;
-                }
-                SweepEvent::RemoveBad(id) => {
-                    active_count[id] -= 1;
-                    bad_count[id] -= 1;
-                    if active_count[id] == 0 {
-                        distinct_active -= 1;
-                        active_id_sum -= id;
-                    }
-                }
-            }
-            i += 1;
-        }
-        if i >= events.len() {
-            break;
-        }
-        let next_x = events[i].0;
-        let hit = if none_count > 0 {
-            IntervalHit::Conflict("a read-back or a value behind a flight is written there")
-        } else if distinct_active > 1 {
-            IntervalHit::Conflict("flights write it through two host copies")
-        } else if distinct_active == 1 {
-            let id = active_id_sum;
-            if bad_count[id] > 0 {
-                IntervalHit::Conflict("no host copy holds all of it")
-            } else {
-                IntervalHit::One(unique[id].clone())
-            }
-        } else {
-            continue;
-        };
-        if let Some(last) = spans.last_mut()
-            && last.to == x
-            && last.hit == hit
-        {
-            last.to = next_x;
-        } else {
-            spans.push(IndexedSpan { from: x, to: next_x, hit });
-        }
-    }
-    spans
-}
-
-fn lookup_interval_spans<'a, T>(
-    spans: &'a [IndexedSpan<T>],
-    from: usize,
-    to: usize,
-) -> Option<(usize, usize, Result<&'a T, &'static str>)> {
-    let idx = spans.partition_point(|s| s.from <= from);
-    let span = idx.checked_sub(1).and_then(|i| spans.get(i))?;
-    if to <= span.to {
-        let res = match &span.hit {
-            IntervalHit::One(v) => Ok(v),
-            IntervalHit::Conflict(msg) => Err(*msg),
-        };
-        Some((span.from, span.to, res))
-    } else {
-        None
-    }
-}
-
-#[derive(Clone)]
-struct ShadowKey(Arc<Shadow>);
-
-impl PartialEq for ShadowKey {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for ShadowKey {}
-
-impl std::hash::Hash for ShadowKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (Arc::as_ptr(&self.0) as usize).hash(state);
-    }
-}
-
-/// Disjoint partition of `writers` intervals for O(log N) + MRU [`holder`] lookups.
-struct WriterIndex {
-    spans: Vec<IndexedSpan<ShadowKey>>,
-    last: Option<(usize, usize, Arc<Shadow>)>,
-    last_miss: Option<(usize, usize, Arc<Shadow>)>,
-}
-
-impl WriterIndex {
-    fn build(writers: &[Writer]) -> Self {
-        let raw: Vec<(usize, usize, Option<(ShadowKey, u64, u64, bool)>)> = writers
-            .iter()
-            .map(|w| {
-                let target = w.shadow.as_ref().map(|s| {
-                    let (start, len) = s.span();
-                    (ShadowKey(s.clone()), start, len, s.in_place())
-                });
-                (w.from, w.to, target)
-            })
-            .collect();
-        Self {
-            spans: build_interval_spans(&raw),
-            last: None,
-            last_miss: None,
-        }
-    }
-
-    fn lookup(&mut self, writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
-        if let Some((a, b, s)) = &self.last
-            && *a <= from
-            && to <= *b
-        {
-            return Ok(s.clone());
-        }
-        if let Some((sf, st, res)) = lookup_interval_spans(&self.spans, from, to) {
-            return match res {
-                Ok(key) => {
-                    let s = key.0.clone();
-                    self.last = Some((sf, st, s.clone()));
-                    Ok(s)
-                }
-                Err(msg) => Err(msg),
-            };
-        }
-        if let Some((mf, mt, s)) = &self.last_miss
-            && *mf == from
-            && *mt == to
-        {
-            return Ok(s.clone());
-        }
-        let s = holder(writers, from, to)?;
-        self.last_miss = Some((from, to, s.clone()));
-        Ok(s)
-    }
 }
 
 /// The host copy that holds `[from, to)` on the card once what `writers`
@@ -701,14 +526,16 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 }
 
 /// What the steps of `runs` do, and which step each is (its list by address,
-/// its place in it, and its index in `runs`). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>, Vec<usize>) {
-    let mut does = Vec::new();
+/// its place in it). `written`: what flights may write.
+fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+    // (Room for all at once: a world submission has some 60,000 steps, and
+    // growing to them was a third of this.)
+    let most: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
+    let mut does = Vec::with_capacity(most);
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
-    let mut steps = Vec::new();
-    let mut step_lists = Vec::new();
-    for (list_idx, list) in runs.iter().enumerate() {
+    let mut steps = Vec::with_capacity(most);
+    for list in runs {
         for (i, step) in list.deferred().copies.iter().enumerate() {
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
@@ -731,11 +558,6 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                         asked: touches(written, at, at + len),
                     }
                 }
-                &Step::Plane((at, len), _) => Does::Read {
-                    from: at,
-                    to: at.saturating_add(len),
-                    asked: touches(written, at, at.saturating_add(len)),
-                },
                 &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
                 Step::Refresh(shadow, at, len) => Does::Refresh {
                     shadow: Arc::as_ptr(shadow) as usize,
@@ -747,30 +569,15 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
-            step_lists.push(list_idx);
         }
     }
-    (does, steps, step_lists)
+    (does, steps)
 }
 
-/// Diagnostics: counts of `BEHIND_PLACED` cut attempts (`[ok, single_list, same_list, split_err]`).
-#[cfg(feature = "diagnostics")]
-static CUT_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-#[cfg(feature = "diagnostics")]
-pub(super) fn note_cut_ok() {
-    CUT_STATS[0].fetch_add(1, Ordering::Relaxed);
-}
-
-#[cfg(feature = "diagnostics")]
-pub(super) fn note_cut_split_err() {
-    CUT_STATS[3].fetch_add(1, Ordering::Relaxed);
-}
-
-/// With flights in the air: if what keeps `runs` from being prepared
-/// now is reads of title memory that can all be done on the card
-/// ([`stage`]), the list that does them. `None` if nothing is in the
-/// way or the old wait is due. Under the submission lock.
+/// With flights in the air: before which of `runs` the submission is cut so
+/// that what reads or writes the bytes of a copy at its place in an earlier
+/// list ([`BEHIND_PLACED`]) is done on the card in front of a submission of
+/// its own, behind that copy.
 pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     if stage() == 0 || !relay_exact() || !placed_order() || runs.len() < 2 {
         return None;
@@ -782,61 +589,54 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, _steps, step_lists) = does_of(&written, runs);
+    let (does, steps) = does_of(&written, runs);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
     }
     let (placed, reader) = behind?;
-    let cut = step_lists[placed] + 1;
-    (step_lists[reader] >= cut).then_some(cut)
-}
-
-/// Per-submission cache of mapped 4 KiB pages checked via `read_into`.
-struct MappedCache {
-    last: usize,
-    pages: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
-}
-
-impl MappedCache {
-    fn new() -> Self {
-        Self {
-            last: usize::MAX,
-            pages: Default::default(),
-        }
-    }
+    let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
+    let cut = place(placed)? + 1;
+    (place(reader)? >= cut).then_some(cut)
 }
 
 /// Whether every page of `[from, to)` can be read (through the kernel:
 /// asking Windows walks the page tables, milliseconds in the title's heap).
 /// `known`: pages that could be, of the same submission: its fills' places
 /// lie eight to a page, and each was read whole to find out.
-fn mapped(from: usize, to: usize, known: &mut MappedCache) -> bool {
+fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
     const PAGE: usize = 4096;
     (from / PAGE..to.div_ceil(PAGE)).all(|page| {
-        if page == known.last || known.pages.contains(&page) {
-            return true;
+        known.contains_key(&page) || {
+            let there = read_into((page * PAGE).max(from) as *const u8, &mut [0]);
+            if there {
+                known.insert(page, ());
+            }
+            there
         }
-        let there = read_into((page * PAGE).max(from) as *const u8, &mut [0]);
-        if there {
-            known.last = page;
-            known.pages.insert(page);
-        }
-        there
     })
 }
 
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
 
+/// Where the bytes of the fill that is `step` (its list by address, its place
+/// in it) go.
+fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
+    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
+    match list.deferred().copies.get(step.1)? {
+        Step::Fill(_, _, _, to) => to.clone(),
+        _ => None,
+    }
+}
+
 /// A step done on the card.
 struct Op {
-    from: (usize, usize),
+    from: (Arc<Shadow>, usize),
     len: usize,
     /// Its place in the buffer between.
     at: u64,
     level: u32,
-    first_read: bool,
     to: To,
 }
 
@@ -964,9 +764,6 @@ impl Taken {
     }
 }
 
-#[cfg(feature = "diagnostics")]
-static STEP_DIAG: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
-
 impl Host {
     /// With flights in the air: if what keeps `runs` from being prepared
     /// now is reads of title memory that can all be done on the card
@@ -983,9 +780,15 @@ impl Host {
             }
             (line.written.clone(), copies(&line))
         };
+        let looked = crate::timeline::span("steps on the card: whether in the way");
         blocked_by(&written, runs, false)?;
-        let taken = if copied_read(&copies, runs) {
+        let read = copied_read(&copies, runs);
+        let elsewhere = early::read_elsewhere(&line(), runs);
+        looked.end();
+        let taken = if read {
             Err("a copy done on the card is read through another host copy")
+        } else if elsewhere {
+            Err("what flights put through one host copy is read through another")
         } else {
             self.take_steps(&written, runs)
         };
@@ -1003,52 +806,20 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        #[cfg(feature = "diagnostics")]
-        let st0 = std::time::Instant::now();
-        let (does, steps, step_lists) = does_of(written, runs);
-        let mut behind = None;
-        let chosen = match plan(&does, stage(), placed_order(), &mut behind) {
-            Ok(chosen) => chosen,
-            Err(why) => {
-                #[cfg(feature = "diagnostics")]
-                if why == BEHIND_PLACED {
-                    if runs.len() < 2 {
-                        CUT_STATS[1].fetch_add(1, Ordering::Relaxed);
-                    } else if let Some((placed, reader)) = behind
-                        && step_lists[placed] == step_lists[reader]
-                    {
-                        CUT_STATS[2].fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                return Err(why);
-            }
-        };
+        let (does, steps) = does_of(written, runs);
+        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
         if chosen.is_empty() {
             return Ok(None);
         }
+        // What is left to the CPU reads what a copy at its place puts into
+        // title memory only when it lands.
+        if place::steps_wait() && does.iter().any(|d| matches!(d, Does::Placed { .. })) {
+            let here: std::collections::HashSet<(usize, usize)> = chosen.iter().map(|&(i, _)| steps[i]).collect();
+            if place::read_by_but(runs, written, |list, i| here.contains(&(std::ptr::from_ref(list) as usize, i))) {
+                return Err("a step left to the CPU reads what a copy at its place writes");
+            }
+        }
         spent.next("steps on the card: what holds their bytes");
-        #[cfg(feature = "diagnostics")]
-        let (plan_ns, st1) = (st0.elapsed().as_nanos() as u64, std::time::Instant::now());
-        // Resolve every chosen fill's destination once per list instead of locking
-        // `HostList::deferred()` inside the per-op loop.
-        let mut fill_tos: Vec<Option<FillTo>> = vec![None; chosen.len()];
-        let mut by_list: Vec<Vec<(usize, usize)>> = vec![Vec::new(); runs.len()];
-        for (pos, &(i, _)) in chosen.iter().enumerate() {
-            if matches!(does[i], Does::Fill { .. }) {
-                by_list[step_lists[i]].push((pos, steps[i].1));
-            }
-        }
-        for (list_idx, items) in by_list.into_iter().enumerate() {
-            if items.is_empty() {
-                continue;
-            }
-            let deferred = runs[list_idx].deferred();
-            for (pos, step_idx) in items {
-                if let Some(Step::Fill(_, _, _, to)) = deferred.copies.get(step_idx) {
-                    fill_tos[pos] = to.clone();
-                }
-            }
-        }
         let mut writers = {
             let line = line();
             let mut all = writers(&line.line);
@@ -1058,35 +829,16 @@ impl Host {
             }));
             all
         };
-        let mut writer_index = WriterIndex::build(&writers);
-        #[cfg(feature = "diagnostics")]
-        let (writers_ns, st2) = (st1.elapsed().as_nanos() as u64, std::time::Instant::now());
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
-        let mut shadows: Vec<Arc<Shadow>> = Vec::with_capacity(64);
-        let mut last_shadow: Option<(usize, usize)> = None;
-        let intern_shadow = |shadows: &mut Vec<Arc<Shadow>>, last_shadow: &mut Option<(usize, usize)>, s: Arc<Shadow>| -> usize {
-            let ptr = Arc::as_ptr(&s) as usize;
-            if let Some((cached_ptr, idx)) = *last_shadow
-                && cached_ptr == ptr
-            {
-                return idx;
-            }
-            if let Some(idx) = shadows.iter().position(|existing| Arc::as_ptr(existing) as usize == ptr) {
-                *last_shadow = Some((ptr, idx));
-                return idx;
-            }
-            let idx = shadows.len();
-            shadows.push(s);
-            *last_shadow = Some((ptr, idx));
-            idx
-        };
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
-        let mut places: HashMap<(usize, usize, usize, u32), u64> =
-            HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
-        let mut room = MappedCache::new();
+        let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
+        // Some 2,800 fills a frame, of a few hundred places: what holds each
+        // is looked for once, as long as no copy is added to the writers.
+        let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
+        let mut room = HashMap::default();
         let mut end = 0u64;
-        for (pos, &(i, level)) in chosen.iter().enumerate() {
+        for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
             };
@@ -1096,11 +848,17 @@ impl Host {
             if len == 0 {
                 return Err("nothing to read");
             }
-            let from = writer_index.lookup(&writers, src, src + len)?;
-            let from_ptr = Arc::as_ptr(&from) as usize;
-            let place = (from_ptr, src, len, level);
-            let (at, first_read) = match places.get(&place) {
-                Some(&at) => (at, false),
+            let from = match held.get(&(src, len)) {
+                Some(from) => from.clone(),
+                None => {
+                    let from = holder(&writers, src, src + len)?;
+                    held.insert((src, len), from.clone());
+                    from
+                }
+            };
+            let place = (Arc::as_ptr(&from) as usize, src, len, level);
+            let at = match places.get(&place) {
+                Some(&at) => at,
                 None => {
                     if end + len as u64 > BETWEEN {
                         return Err("too much at once");
@@ -1111,13 +869,12 @@ impl Host {
                     let at = end;
                     end = (end + len as u64).next_multiple_of(256);
                     places.insert(place, at);
-                    (at, true)
+                    at
                 }
             };
-            let from_idx = intern_shadow(&mut shadows, &mut last_shadow, from);
             let to = match does[i] {
                 Does::Copy { .. } => {
-                    let to = writer_index.lookup(&writers, dst, dst + len)?;
+                    let to = holder(&writers, dst, dst + len)?;
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
@@ -1132,27 +889,24 @@ impl Host {
                         to: dst + len,
                         copy: true,
                     });
-                    writer_index = WriterIndex::build(&writers);
+                    held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_tos[pos].take() {
+                _ => match fill_to(runs, steps[i]) {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
                 },
             };
             ops.push(Op {
-                from: (from_idx, src),
+                from: (from, src),
                 len,
                 at,
                 level,
-                first_read,
                 to,
             });
         }
         spent.next("steps on the card: the list");
-        #[cfg(feature = "diagnostics")]
-        let (ops_ns, st3) = (st2.elapsed().as_nanos() as u64, std::time::Instant::now());
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
@@ -1162,12 +916,11 @@ impl Host {
         // to the last, whatever the steps.)
         let mut spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
         for op in &ops {
-            let from_shadow = &shadows[op.from.0];
             let to = match &op.to {
                 To::Copy(to, dst) => Some((to, *dst)),
                 _ => None,
             };
-            for (shadow, at) in std::iter::once((from_shadow, op.from.1)).chain(to) {
+            for (shadow, at) in std::iter::once((&op.from.0, op.from.1)).chain(to) {
                 let span = spans.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| (shadow.clone(), at, at + op.len));
                 (span.1, span.2) = (span.1.min(at), span.2.max(at + op.len));
             }
@@ -1186,13 +939,14 @@ impl Host {
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
         for level in 0..=levels {
-            let mut reads = Vec::with_capacity(ops.len());
+            let mut reads = Vec::new();
             let mut writes = Vec::new();
             for op in ops.iter().filter(|op| op.level == level) {
                 let len = op.len as u64;
-                if op.first_read {
-                    let from_shadow = &shadows[op.from.0];
-                    reads.push((&from_shadow.buffer, from_shadow.offset(op.from.1 as u64), op.at, len));
+                let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
+                // (Each place once.)
+                if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some() {
+                    reads.push(read);
                 }
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
@@ -1206,44 +960,30 @@ impl Host {
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
-        #[cfg(feature = "diagnostics")]
-        let (record_ns, st4) = (st3.elapsed().as_nanos() as u64, std::time::Instant::now());
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
-        let cap = ops.len() / parts + 1;
-        let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> = (0..parts).map(|_| Vec::with_capacity(cap)).collect();
-        for op in &ops {
-            if let To::Slot(heap, index) = &op.to {
-                buckets[*index as usize / 4 % parts].push((*heap, *index, gpu + op.at, op.len as u32));
-            }
-        }
         crate::land::each_under(parts, &|part| {
-            crate::descriptor::constant_slots(&buckets[part], &own.between, gpu);
+            for op in &ops {
+                if let To::Slot(heap, index) = &op.to
+                    && *index as usize / 4 % parts == part
+                {
+                    // (A heap that is gone: nothing can read the slot.)
+                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                }
+            }
         });
-        #[cfg(feature = "diagnostics")]
-        {
-            STEP_DIAG[0].fetch_add(plan_ns, Ordering::Relaxed);
-            STEP_DIAG[1].fetch_add(writers_ns, Ordering::Relaxed);
-            STEP_DIAG[2].fetch_add(ops_ns, Ordering::Relaxed);
-            STEP_DIAG[3].fetch_add(record_ns, Ordering::Relaxed);
-            STEP_DIAG[4].fetch_add(st4.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            STEP_DIAG[5].fetch_add(1, Ordering::Relaxed);
-        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        noted(&ops, &shadows);
+        noted(&ops);
         spent.end();
-        let mut taken_steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>> =
-            std::collections::HashSet::with_capacity_and_hasher(chosen.len(), Default::default());
-        taken_steps.extend(chosen.iter().map(|&(i, _)| steps[i]));
         Ok(Some(Taken {
             own,
-            steps: taken_steps,
+            steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
             copied,
         }))
     }
@@ -1271,7 +1011,7 @@ type Noted = std::collections::HashMap<(usize, (u64, u64), (u64, u64)), (u64, us
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
 
 #[cfg(feature = "diagnostics")]
-fn noted(ops: &[Op], shadows: &[Arc<Shadow>]) {
+fn noted(ops: &[Op]) {
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Default::default);
     for op in ops {
@@ -1279,7 +1019,7 @@ fn noted(ops: &[Op], shadows: &[Arc<Shadow>]) {
             To::Copy(to, dst) => (to.span(), *dst),
             To::Slot(..) | To::Buffer(_) => ((0, 0), 0),
         };
-        let e = noted.entry((op.len, shadows[op.from.0].span(), to)).or_default();
+        let e = noted.entry((op.len, op.from.0.span(), to)).or_default();
         *e = (e.0 + 1, op.from.1, dst);
     }
 }
@@ -1301,26 +1041,18 @@ pub(super) fn log(frames: f64) {
     );
     #[cfg(feature = "diagnostics")]
     {
-        let st: [u64; 6] = std::array::from_fn(|i| STEP_DIAG[i].swap(0, Ordering::Relaxed));
-        if st[5] > 0 {
+        let r: Vec<f64> = place::READERS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        if r.iter().any(|&n| n > 0.0) {
             tracing::info!(
-                "card_steps breakdown per frame ({:.0} calls): plan {:.2} ms, writers {:.2} ms, ops/map {:.2} ms, record {:.2} ms, slots {:.2} ms",
-                st[5] as f64 / frames,
-                st[0] as f64 / 1e6 / frames,
-                st[1] as f64 / 1e6 / frames,
-                st[2] as f64 / 1e6 / frames,
-                st[3] as f64 / 1e6 / frames,
-                st[4] as f64 / 1e6 / frames,
-            );
-        }
-        let c: Vec<f64> = CUT_STATS.iter().map(|v| v.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-        if c.iter().any(|&v| v > 0.0) {
-            tracing::info!(
-                "BEHIND_PLACED cuts per frame: {:.2} cut ok, {:.2} single-list, {:.2} same-list, {:.2} split-err",
-                c[0],
-                c[1],
-                c[2],
-                c[3],
+                "what a copy at its place writes, found read on the CPU behind it, per frame (looks, all threads): {:.2} by \
+                 another such copy, {:.2} by a buffer copy, {:.2} by a fill, {:.2} by a texture, {:.2} by a step of ours, {:.2} through another host copy behind a fill that \
+                 goes through it (or with VICTORY_PLACED_OTHERS)",
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                r[4],
+                r[5]
             );
         }
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -1392,18 +1124,6 @@ mod tests {
         assert_eq!(planned(&does), [(0, 0)]);
     }
 
-    #[test]
-    fn plan_enforces_most_and_preserves_mixed_levels() {
-        let mut over = Vec::with_capacity(MOST + 1);
-        for i in 0..=MOST {
-            over.push(fill(i * 64, 64, true));
-        }
-        assert_eq!(plan(&over, 2, true, &mut None), Err("too many steps depend on it"));
-
-        let chain = [copy(1000, 5000, 64, true), fill(1016, 32, false), fill(5000, 32, false)];
-        assert_eq!(planned(&chain), [(0, 0), (1, 1)]);
-    }
-
     /// What depends on a taken step, or it on it, is taken too, on the level
     /// the order of the steps asks for.
     #[test]
@@ -1459,6 +1179,38 @@ mod tests {
         assert_eq!(behind(&[placed, copy(3000, 5000, 8, true)]), Some((0, 1)));
         assert_eq!(behind(&[copy(2060, 5000, 8, true), placed]), None);
         assert_eq!(behind(&[placed, copy(2060, 5000, 8, true)]), Some((0, 1)));
+    }
+
+    #[test]
+    fn indexed_dependencies_match_pairwise() {
+        let mut seed = 0x12345678u32;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize % n
+        };
+        for count in [1, 2, 17, 129, 1024, 2800] {
+            for _ in 0..8 {
+                let does: Vec<_> = (0..count).map(|_| {
+                    let src = random(8192);
+                    let dst = random(8192);
+                    let len = 1 + random(256);
+                    if random(3) == 0 {
+                        fill(src, len, true)
+                    } else {
+                        copy(dst, src, len, true)
+                    }
+                }).collect();
+                let order: Vec<_> = (0..count).filter(|_| random(5) != 0).collect();
+                let expected = pairwise_levels(&does, &order);
+                assert_eq!(indexed_levels(&does, &order), Some(expected.clone()));
+                assert_eq!(dependency_levels(&does, &order), expected);
+            }
+        }
+        let adjacent = [copy(32, 0, 16, true), fill(48, 8, true), fill(47, 2, true)];
+        assert_eq!(indexed_levels(&adjacent, &[0, 1, 2]), Some(vec![(0, 0), (1, 0), (2, 1)]));
+        let empty = [copy(32, 0, 16, true), fill(33, 0, true)];
+        assert!(indexed_levels(&empty, &[0, 1]).is_none());
+        assert_eq!(dependency_levels(&empty, &[0, 1]), pairwise_levels(&empty, &[0, 1]));
     }
 
     /// Whatever the steps, done level by level (in a level every read
@@ -1750,114 +1502,5 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
-    }
-
-    #[test]
-    fn interval_spans_partition_matches_conflicts_and_merges() {
-        let writers = vec![
-            (100, 300, Some((1u32, 100u64, 300u64, false))),
-            (200, 400, Some((1u32, 100u64, 300u64, false))),
-            (350, 450, Some((2u32, 350u64, 150u64, false))),
-            (500, 600, None),
-            (700, 800, Some((3u32, 700u64, 100u64, true))),
-            (900, 1000, Some((4u32, 920u64, 80u64, false))),
-        ];
-        let spans = build_interval_spans(&writers);
-        assert_eq!(lookup_interval_spans(&spans, 100, 350).map(|(_, _, r)| r), Some(Ok(&1)));
-        assert_eq!(
-            lookup_interval_spans(&spans, 360, 390).map(|(_, _, r)| r),
-            Some(Err("flights write it through two host copies"))
-        );
-        assert_eq!(lookup_interval_spans(&spans, 400, 450).map(|(_, _, r)| r), Some(Ok(&2)));
-        assert_eq!(
-            lookup_interval_spans(&spans, 520, 560).map(|(_, _, r)| r),
-            Some(Err("a read-back or a value behind a flight is written there"))
-        );
-        assert_eq!(
-            lookup_interval_spans(&spans, 710, 750).map(|(_, _, r)| r),
-            Some(Err("no host copy holds all of it"))
-        );
-        assert_eq!(
-            lookup_interval_spans(&spans, 900, 910).map(|(_, _, r)| r),
-            Some(Err("no host copy holds all of it"))
-        );
-        assert_eq!(lookup_interval_spans(&spans, 920, 1000).map(|(_, _, r)| r), Some(Ok(&4)));
-        assert!(lookup_interval_spans(&spans, 620, 650).is_none());
-        assert!(lookup_interval_spans(&spans, 390, 410).is_none());
-    }
-
-    #[test]
-    fn interval_spans_fuzz_matches_bruteforce_and_scales_linearly() {
-        let mut seed = 0x5EED_1234u64;
-        let mut next = |n: u64| -> usize {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            ((seed >> 16) % n) as usize
-        };
-        let brute = |writers: &[(usize, usize, Option<(u32, u64, u64, bool)>)], from: usize, to: usize| {
-            let mut found: Option<(u32, u64, u64, bool)> = None;
-            for (wf, wt, target) in writers {
-                if !(*wf < to && from < *wt) {
-                    continue;
-                }
-                match (target, found) {
-                    (None, _) => return Some(Err("a read-back or a value behind a flight is written there")),
-                    (Some((s, _, _, _)), Some((f, _, _, _))) if *s != f => {
-                        return Some(Err("flights write it through two host copies"));
-                    }
-                    (Some(t), None) => found = Some(*t),
-                    _ => {}
-                }
-            }
-            found.map(|(s, start, len, in_place)| {
-                if in_place || (from as u64) < start || (to as u64) > start.saturating_add(len) {
-                    Err("no host copy holds all of it")
-                } else {
-                    Ok(s)
-                }
-            })
-        };
-
-        for _ in 0..200 {
-            let shadows = [
-                (1u32, next(60) as u64, (40 + next(120)) as u64, next(8) == 0),
-                (2u32, next(80) as u64, (50 + next(120)) as u64, next(8) == 0),
-                (3u32, next(100) as u64, (50 + next(140)) as u64, next(8) == 0),
-            ];
-            let count = 1 + next(30);
-            let mut writers = Vec::with_capacity(count);
-            for _ in 0..count {
-                let from = next(200);
-                let to = from + 1 + next(80);
-                let target = if next(6) == 0 {
-                    None
-                } else {
-                    Some(shadows[next(3)])
-                };
-                writers.push((from, to, target));
-            }
-            let spans = build_interval_spans(&writers);
-            for _ in 0..40 {
-                let a = next(220);
-                let b = a + 1 + next(40);
-                if let Some((_, _, res)) = lookup_interval_spans(&spans, a, b) {
-                    let expected = brute(&writers, a, b);
-                    match (res.copied(), expected) {
-                        (Ok(got), Some(Ok(exp))) => assert_eq!(got, exp, "a={a} b={b}"),
-                        (Err(_), Some(Err(_))) => {}
-                        _ => panic!("mismatch a={a} b={b} got={res:?} expected={expected:?}"),
-                    }
-                }
-            }
-        }
-
-        // 4,000 overlapping writers complete instantaneously and merge cleanly.
-        let stress: Vec<_> = (0..4000)
-            .map(|i| {
-                let at = (i * 23) % 90_000;
-                (at, at + 500, Some((1u32, 0u64, 100_000u64, false)))
-            })
-            .collect();
-        let spans = build_interval_spans(&stress);
-        assert_eq!(lookup_interval_spans(&spans, 100, 900).map(|(_, _, r)| r), Some(Ok(&1)));
     }
 }

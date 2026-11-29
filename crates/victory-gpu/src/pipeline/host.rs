@@ -127,6 +127,20 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+    // A diagnostic (`VICTORY_ALPHA_TO_COVERAGE=0`): alpha to coverage off.
+    // With one sample a pixel the host keeps a pixel of alpha 0.5 or more
+    // and drops the rest; the console dithers it (its alpha-to-mask
+    // offsets), which the title's fades between levels of detail may count
+    // on: two levels crossing at alphas under 0.5 would both be dropped.
+    if blend.AlphaToCoverageEnable.as_bool() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("a pipeline asks for alpha to coverage"));
+        if std::env::var_os("VICTORY_ALPHA_TO_COVERAGE").is_some_and(|v| v == "0") {
+            let mut off = *blend;
+            off.AlphaToCoverageEnable = false.into();
+            return host_blend(&off, targets);
+        }
+    }
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
     let blends = |i: usize| {
@@ -366,10 +380,6 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
-    /// Whether this stage binds `SLOT_MEMORY` (memory-by-address directory).
-    pub(crate) has_memory: bool,
-    /// Bitmask of root SRV slots needing `USER_VIEW_BIAS` user-data computation.
-    pub(crate) biased_srvs: u128,
 }
 
 impl Stage {
@@ -396,33 +406,21 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
-    /// Precomputed check for `BAKE_PIXEL_SHADERS` / `BAKE_GEOMETRY_SHADERS`.
-    pub(crate) bake_shader: bool,
-    /// Whether any stage can store to buffers (`Translated::stores`).
-    pub(crate) stores: bool,
-    /// Whether any stage can store to any UAV (buffer or image/texture).
-    pub(crate) writes_uav: bool,
-    /// Whether any stage binds title root SRVs or UAVs (needs a view heap).
+    /// Precomputed hot-path flags derived once from `stages` at pipeline creation.
+    pub(crate) any_stores: bool,
+    pub(crate) is_bake: bool,
+    pub(crate) has_probe: bool,
     pub(crate) needs_view_heap: bool,
+    pub(crate) is_ui_composite: bool,
+    pub(crate) mesh_split: u32,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) any_watched: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
-}
-
-fn pipeline_flags(stages: &[Stage]) -> (bool, bool, bool, bool) {
-    let bake_shader = stages.iter().any(|s| {
-        let h = s.shader.hash.as_str();
-        crate::draw::BAKE_PIXEL_SHADERS.contains(&h) || crate::draw::BAKE_GEOMETRY_SHADERS.contains(&h)
-    });
-    let stores = stages.iter().any(|s| s.translated().stores);
-    let writes_uav = stages
-        .iter()
-        .any(|s| s.translated().stores_any_uav || !s.root_uavs.is_empty());
-    let needs_view_heap = stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty());
-    (bake_shader, stores, writes_uav, needs_view_heap)
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -451,14 +449,22 @@ impl HostPipeline {
         if compute.is_none()
             && shaders
                 .iter()
-                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
+                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh" | "geometry"))
         {
             return refuse(
-                "only vertex, mesh, pixel and compute stages are translated",
+                "only vertex, mesh, geometry, pixel and compute stages are translated",
                 shaders,
             );
         }
         let mesh = find("mesh");
+        // The title's geometry stage (the GS half of the console's merged
+        // ES+GS stage, translated as a geometry shader): between the vertex
+        // shader (the container's hardware-VS program, which computes what
+        // its ES program hands the GS) and the pixel shader.
+        let geometry = find("geometry");
+        if mesh.is_some() && geometry.is_some() {
+            return refuse("a mesh pipeline with a geometry stage", shaders);
+        }
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
         } else {
@@ -469,13 +475,17 @@ impl HostPipeline {
             };
             let mut stages = vec![first];
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
+            stages.extend(geometry.map(|gs| (gs, D3D12_SHADER_VISIBILITY_GEOMETRY)));
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        for (s, _) in &stages {
-            s.translated()?;
+        {
+            let _shaders = crate::timeline::span("pipeline: get translated shaders");
+            for (s, _) in &stages {
+                s.translated()?;
+            }
         }
         let host = host()?;
 
@@ -501,20 +511,12 @@ impl HostPipeline {
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
-            let mut biased_srvs = 0u128;
-            for u in &t.user_data {
-                if u.root == victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS) && u.slot < 128 {
-                    biased_srvs |= 1u128 << u.slot;
-                }
-            }
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
-                has_memory: t.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY),
-                biased_srvs,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -557,7 +559,6 @@ impl HostPipeline {
                         slot == victory_shader::emit::SLOT_FAULTS
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
-                            || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
@@ -625,6 +626,27 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let any_stores = bound.iter().any(|s| s.translated().stores);
+        let is_bake = bound
+            .iter()
+            .any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+        let has_probe = bound.iter().any(|s| s.shader.probe.is_some());
+        let needs_view_heap = bound
+            .iter()
+            .any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty());
+        let is_ui_composite = bound
+            .iter()
+            .any(|s| s.shader.ui_part == Some(crate::framegen::UiPart::Vertex))
+            && bound
+                .iter()
+                .any(|s| s.shader.ui_part == Some(crate::framegen::UiPart::Pixel));
+        let mesh_split = bound
+            .iter()
+            .flat_map(|s| s.translated().host.user_data.iter())
+            .find(|u| u.root == victory_shader::RootType::Other(victory_shader::emit::USER_MESH_SPLIT))
+            .map_or(1, |u| u.dword.max(1));
+        #[cfg(feature = "diagnostics")]
+        let any_watched = bound.iter().any(|s| s.shader.watched);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -666,21 +688,24 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let (bake_shader, stores, writes_uav, needs_view_heap) = pipeline_flags(&bound);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
                 stages: bound,
-                bake_shader,
-                stores,
-                writes_uav,
-                needs_view_heap,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                any_stores,
+                is_bake,
+                has_probe,
+                needs_view_heap,
+                is_ui_composite,
+                mesh_split,
+                #[cfg(feature = "diagnostics")]
+                any_watched,
                 state: String::new(),
             });
         }
@@ -724,31 +749,51 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let (bake_shader, stores, writes_uav, needs_view_heap) = pipeline_flags(&bound);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
                 root,
                 stages: bound,
-                bake_shader,
-                stores,
-                writes_uav,
-                needs_view_heap,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                any_stores,
+                is_bake,
+                has_probe,
+                needs_view_heap,
+                is_ui_composite,
+                mesh_split,
+                #[cfg(feature = "diagnostics")]
+                any_watched,
                 state: String::new(),
             });
         }
 
+        // The stages by visibility: the vertex shader is the first, a pixel
+        // and a geometry shader may follow.
+        let code_of = |visibility: D3D12_SHADER_VISIBILITY| {
+            stages
+                .iter()
+                .find(|(_, v)| *v == visibility)
+                .and_then(|(s, _)| s.translated())
+                .map_or(D3D12_SHADER_BYTECODE::default(), |t| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
+                    BytecodeLength: t.host.dxil.len(),
+                })
+        };
+        let title_gs = geometry
+            .and_then(|gs| gs.translated())
+            .map(|t| &t.host.dxil[..]);
         // A pipeline the title makes for rectangles gets a geometry stage
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
+        if g.topology.0 == RECTANGLES && title_gs.is_some() {
+            tracing::warn!(?shaders, "rectangles drawn through the title's geometry stage: no rectangle stage of ours");
+        } else if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|(s, _)| s.translated());
             let vs = &stages[0].0.translated()?.host.dxil;
             match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
@@ -760,13 +805,15 @@ impl HostPipeline {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
-            PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
-                D3D12_SHADER_BYTECODE {
+            PS: code_of(D3D12_SHADER_VISIBILITY_PIXEL),
+            GS: match (title_gs, rect_gs.as_ref()) {
+                (Some(_), _) => code_of(D3D12_SHADER_VISIBILITY_GEOMETRY),
+                (None, Some(gs)) => D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
-                }
-            }),
+                },
+                (None, None) => D3D12_SHADER_BYTECODE::default(),
+            },
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
@@ -788,19 +835,26 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        // A pipeline with the geometry stage has a name of its own in the
+        // A pipeline with a geometry stage has a name of its own in the
         // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::library::name(
-                "graphics rectangles",
+        let ps_code = code_bytes(&code_of(D3D12_SHADER_VISIBILITY_PIXEL));
+        let name = |gs: Option<&Vec<u8>>| match (title_gs, gs) {
+            (Some(gs), _) => super::library::name(
+                "graphics geometry",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[&code_bytes(&code(0)), &ps_code, gs],
                 &state,
             ),
-            None => super::library::name(
+            (None, Some(gs)) => super::library::name(
+                "graphics rectangles",
+                &root_blob,
+                &[&code_bytes(&code(0)), &ps_code, &gs[..]],
+                &state,
+            ),
+            (None, None) => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&code_bytes(&code(0)), &ps_code],
                 &state,
             ),
         };
@@ -845,21 +899,24 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
-        let (bake_shader, stores, writes_uav, needs_view_heap) = pipeline_flags(&bound);
         Some(HostPipeline {
             compute: false,
             mesh: false,
             pso,
             root,
             stages: bound,
-            bake_shader,
-            stores,
-            writes_uav,
-            needs_view_heap,
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            any_stores,
+            is_bake,
+            has_probe,
+            needs_view_heap,
+            is_ui_composite,
+            mesh_split,
+            #[cfg(feature = "diagnostics")]
+            any_watched,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1065,6 +1122,50 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
+/// The heaps translated shaders index directly (shader model 6.6): every
+/// host pipeline's root signature carries both flags.
+pub(crate) const DIRECTLY_INDEXED: D3D12_ROOT_SIGNATURE_FLAGS = D3D12_ROOT_SIGNATURE_FLAGS(
+    D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED.0
+        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED.0,
+);
+
+/// The text of a D3D blob (the serializer's reason for a refusal).
+pub(crate) fn blob_text(blob: &ID3DBlob) -> String {
+    // SAFETY: the blob's own buffer, read before the blob is released.
+    let text = unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    };
+    String::from_utf8_lossy(text)
+        .trim_end_matches(['\0', '\n'])
+        .to_owned()
+}
+
+/// Why the D3D12 runtime in use refuses to serialize an empty root
+/// signature with `flags`; `None` if it serializes it. It is the runtime
+/// (`d3d12.dll`, or the Agility SDK's `D3D12Core.dll`), not the card or its
+/// driver, that knows the flags: Windows 10's in-box runtime stops at shader
+/// model 6.5 and refuses the directly indexed heap flags with "Unsupported
+/// bit-flag set", so every host pipeline is refused there.
+pub(crate) fn runtime_refuses(flags: D3D12_ROOT_SIGNATURE_FLAGS) -> Option<String> {
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                Flags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    let mut error: Option<ID3DBlob> = None;
+    // SAFETY: an empty description; both blobs are owned here.
+    let made = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) };
+    match made {
+        Ok(()) => None,
+        Err(e) => Some(error.as_ref().map_or_else(|| e.to_string(), blob_text)),
+    }
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -1084,9 +1185,7 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                Flags: input | DIRECTLY_INDEXED,
             },
         },
     };
@@ -1097,11 +1196,7 @@ fn root_signature(
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
             if let Some(error) = error {
-                let text = std::slice::from_raw_parts(
-                    error.GetBufferPointer().cast::<u8>(),
-                    error.GetBufferSize(),
-                );
-                tracing::warn!("root signature: {}", String::from_utf8_lossy(text));
+                tracing::warn!("root signature: {}", blob_text(&error));
             }
             return Err(e);
         }
@@ -1218,6 +1313,48 @@ mod tests {
         b
     }
 
+    /// The runtime's refusal reads as #168's log does. A device that reports
+    /// shader model 6.6 comes from a runtime that knows 6.6, so that runtime
+    /// serializes the directly indexed heaps. The converse does not hold: the
+    /// runtime knows the flags whatever the card supports.
+    #[test]
+    fn the_runtime_refuses_flags_it_does_not_know() {
+        let unknown = D3D12_ROOT_SIGNATURE_FLAGS(0x80_0000);
+        let why = runtime_refuses(unknown).expect("an unknown flag serialized");
+        assert_eq!(
+            why,
+            "Unsupported bit-flag set (root signature flags 800000)."
+        );
+        assert_eq!(
+            runtime_refuses(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT),
+            None
+        );
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        // SAFETY: the query writes the structure of the given size.
+        let sm66 = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut model).cast(),
+                size_of_val(&model) as u32,
+            )
+        }
+        .is_ok()
+            && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+        let flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | DIRECTLY_INDEXED;
+        if sm66 {
+            assert_eq!(runtime_refuses(flags), None);
+        }
+        if sm66 {
+            assert!(root_signature(&host.device, &[], &[], false).is_ok());
+            assert!(root_signature(&host.device, &[], &[], true).is_ok());
+        }
+    }
+
     #[test]
     fn integer_targets_do_not_blend() {
         let t = targets(&[
@@ -1256,7 +1393,7 @@ mod tests {
 
     const VS: &str = "float4 main(uint i : SV_VertexID) : SV_Position {
         float2 p = float2((i << 1) & 2, i & 2);
-        return float4(p * 2.0 - 1.0, 0.5, 1.0);
+        return float4(p * 2.0 - 1.0, 0.75, 1.0);
     }";
 
     /// A graphics pipeline with `DepthBoundsTestEnable` loads back from the
@@ -1281,14 +1418,15 @@ mod tests {
         let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
 
         let mut g = GraphicsState::default();
-        // Subobject 21 (`DEPTH_STENCIL1`) with `DepthBoundsTestEnable = true`,
-        // depth test itself off so only depth bounds gates the draw.
+        // WARP can ignore depth bounds with DepthEnable off even when it
+        // reports support. ALWAYS with writes off leaves bounds as the
+        // only test that can reject the draw.
         #[repr(C, align(8))]
         struct Sub21(u32, D3D12_DEPTH_STENCIL_DESC1);
         let sub = Sub21(
             21,
             D3D12_DEPTH_STENCIL_DESC1 {
-                DepthEnable: false.into(),
+                DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
                 DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
                 DepthBoundsTestEnable: true.into(),
@@ -1327,19 +1465,18 @@ mod tests {
             &[&vs, &ps],
             &g.describe(),
         );
-        let pso = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+        graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
             .expect("depth-bounds PSO made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+        let pso = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
             .expect("depth-bounds PSO made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the depth-bounds pipeline was compiled again instead of loaded from the library"
         );
 
-        // Execute two draws against a depth buffer cleared to 0.5:
-        // 1) bounds [0.6, 1.0] -> rejected (target stays 0)
-        // 2) bounds [0.4, 0.6] replayed onto a fresh HostList -> passes (target becomes 255)
+        // The depth bounds test reads the stored 0.5, distinct from the
+        // incoming vertex depth of 0.75.
         let make_tex = |format, flags, state, clear: D3D12_CLEAR_VALUE| {
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -1426,6 +1563,11 @@ mod tests {
             out.unwrap()
         };
 
+        // The directly indexed root signature requires both heaps.
+        let heaps = [
+            Some(host.fallback_view_heap().expect("CBV/SRV/UAV heap").clone()),
+            Some(host.fallback_sampler_heap().expect("sampler heap").clone()),
+        ];
         let run_draw = |min: f32, max: f32| -> u8 {
             let mut state = crate::draw::State::default();
             let first_list = host.new_list().unwrap();
@@ -1457,6 +1599,7 @@ mod tests {
                 list.list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
                 list.list.RSSetViewports(&[vp]);
                 list.list.RSSetScissorRects(&[rect]);
+                list.list.SetDescriptorHeaps(&heaps);
                 list.list.SetGraphicsRootSignature(&root);
                 list.list.SetPipelineState(&pso);
                 list.list
@@ -1508,6 +1651,7 @@ mod tests {
         };
 
         assert_eq!(run_draw(0.6, 1.0), 0, "depth 0.5 outside [0.6, 1.0] must be rejected");
+        assert_eq!(run_draw(0.0, 0.4), 0, "depth 0.5 outside [0.0, 0.4] must be rejected");
         assert_eq!(run_draw(0.4, 0.6), 255, "depth 0.5 inside [0.4, 0.6] must pass");
     }
 

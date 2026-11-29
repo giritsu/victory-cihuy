@@ -24,11 +24,6 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// root SRV also tells the host that the buffer views of the whole heap
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
-/// The same table of strides and format kinds as [`SLOT_STRIDES`], bound for
-/// shaders that only inspect views from descriptor tables (`RootType::Table`).
-/// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
-/// running the full bindless heap buffer sweep.
-pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -37,8 +32,54 @@ pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
-/// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
+/// Dwords of the [`SLOT_STRIDES`] buffer's strides: heap indices are
+/// clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// Where the [`SLOT_STRIDES`] buffer's second table begins (bytes): two
+/// dwords per view heap slot, the title address of the buffer view (or
+/// ray-tracing structure) there, low 32 bits first; 0 for anything else.
+/// Read by a program that takes the address out of a descriptor it picks
+/// at a computed index and walks the memory behind it.
+pub const VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT * 4;
+/// Where the [`SLOT_STRIDES`] buffer's third table begins (bytes): one
+/// dword per view heap slot, the bytes the buffer view there spans (its
+/// elements times their size, rounded up to whole dwords; a constant
+/// buffer view's size), 0 for anything else. What `getDimensions` of the
+/// raw view the host makes of it says, read instead of asking the view
+/// ([`size_from_table`]).
+pub const VIEW_SIZES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
+/// Bytes of the whole [`SLOT_STRIDES`] buffer.
+pub const SLOT_STRIDES_BYTES: u32 = VIEW_SIZES + SLOT_STRIDES_COUNT * 4;
+
+/// Whether the byte count of a raw buffer view a program picks from the
+/// view heap, read as its descriptor's record count, comes from the host's
+/// table by heap slot ([`VIEW_SIZES`]) instead of `getDimensions`
+/// (`VICTORY_SIZE_FROM_TABLE=0`: from `getDimensions`, as before). AMD's
+/// D3D12 compiler (amdxc64 32.0.32029, RX 9070 XT) crashes making the
+/// pipeline of a compute program that asks a heap-picked `ByteAddressBuffer`
+/// its size and then reads it at an offset computed from that size (the
+/// title's `bvh_skinning` and skinned-particle programs: `size / 80 - 1`
+/// elements in); a handle of its own for the query (`waveReadLaneFirst`)
+/// does not stop it, leaving the query out does. Part of the translation:
+/// the shader cache keys on it (its name is a `VICTORY_*` switch).
+pub fn size_from_table() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SIZE_FROM_TABLE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a pixel program whose stage data asks for the depth and stencil
+/// tests before it runs is declared so on the host too
+/// (`VICTORY_EARLY_DEPTH=0`: not, as before). Without it a host tests after
+/// any program that writes an unordered view, and what the test would have
+/// refused has written by then: the title's `PS_AlphaPrepass` put a window's
+/// depth and motion over the character in front of it, and the temporal
+/// passes smeared the character in the window's shape (capture-3 of
+/// 2026-11-28). Part of the translation: the shader cache keys on it (its
+/// name is a `VICTORY_*` switch).
+pub fn early_depth() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -99,11 +140,20 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword of a mesh program that runs
+/// each console group as several host groups (its outputs pass the host's
+/// 32 KiB at the console's 128 vertices): the host dispatches the
+/// metadata's `dword` (4) times the title's group count and sets the
+/// dword to 0. The program reads the console group as the host group's
+/// id divided by that.
+pub const USER_MESH_SPLIT: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
+    /// `ForceEarlyDepthStencil` (HLSL's `[earlydepthstencil]`): no feature bit.
+    pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
@@ -189,6 +239,27 @@ pub fn set_raw_views(first: u32) {
     RAW_VIEWS.store(first, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`constants_raw`].
+    pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
+/// bytes, a table's through the raw twin of its slot ([`raw_views`]), a root one as a root SRV,
+/// so the host can give the card the title's bytes where they are (16-byte aligned, which a
+/// constant buffer view cannot take) instead of a copy made at every submission. The host's
+/// views must follow: the twin of every constant buffer's slot a raw view of its bytes. Part of
+/// the translation: the shader cache keys on the switch.
+pub fn constants_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CONSTANTS_RAW_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]
@@ -225,6 +296,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Legacy products (`v_mul_legacy_f32`...) that test a factor on zero.
+    pub zero_tests: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -281,6 +354,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            zero_tests: 0,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -791,6 +865,11 @@ impl Shader {
             self.m.named_md("dx.viewIdState", vec![view_node]);
         }
 
+        if self.pixel {
+            container::same_mode_per_row(&mut self.inputs, true);
+        } else {
+            container::same_mode_per_row(&mut self.outputs, false);
+        }
         let sigs = if graphics {
             let ins = self.signature_md(self.inputs.clone());
             let outs = self.signature_md(self.outputs.clone());

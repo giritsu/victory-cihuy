@@ -23,10 +23,23 @@
 
 #[cfg(windows)]
 mod console_insn;
+pub mod constant_ring;
 mod crash;
+#[cfg(windows)]
+pub mod descriptor_sites;
+pub mod frame_rate;
+#[cfg(windows)]
+mod minidump;
 pub mod prepare;
 pub(crate) mod publish;
+pub mod resolution;
 pub mod resolve;
+pub mod stream_limits;
+pub mod queue_hook;
+pub mod settings_hook;
+pub mod stream_pump;
+pub mod submit_merge;
+pub mod title_quality;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -37,6 +50,10 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+/// The title's TLS index and its rewritten TLS-array loads, for code of
+/// ours that reads the title's thread-local data or compares its code.
+#[cfg(windows)]
+pub use tls::{image_tls_index, is_redirected_load, is_tls_load, redirect_code, same_code};
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]
@@ -46,6 +63,8 @@ mod windows;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
+#[cfg(windows)]
+pub use minidump::{watch_for_hangs, write_dumps_to};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};
@@ -55,7 +74,7 @@ pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use profile::profile_on_schedule;
 #[cfg(windows)]
-pub use threads::disable_thread_calls;
+pub use threads::{disable_thread_calls, set_before_thread_shutdown};
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]

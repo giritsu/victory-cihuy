@@ -1,14 +1,28 @@
 //! Host-memory admission for speculative texture work and reusable upload storage.
+//!
+//! From codec-d/cool_fox (641835a4, fabb872a, c64fc9b4, 08e4574d, e94d277a; the
+//! values of the last). Only with `VICTORY_RESIDENCY=1` ([`on`]): the memory
+//! of the system is then asked once a second; below 3 GiB of free RAM or 4 GiB
+//! of commit (out again above 5 / 6) texture prefetch is limited to 64 MiB a
+//! frame and idle scratch and staging blocks are let go; below 1.5 GiB of
+//! commit to 16 MiB; the texture pass stops below 512 MiB of commit, new
+//! staging blocks for textures picked by index below 1 GiB. With 32 GiB of RAM
+//! or less (or `VICTORY_RESIDENCY_LIMITED=1`) the budgets of a smaller PC.
+//! Off, nothing here changes anything, except that for 500 ms after the card
+//! refused memory (E_OUTOFMEMORY) the texture pass stops ([`upload_refused`]).
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 const MIB: u64 = 1 << 20;
+
+/// `VICTORY_RESIDENCY=1`: the memory budgets of this module (off by default).
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY").is_some_and(|v| v == "1"))
+}
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
-static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
-static SHARED_CRITICAL: AtomicBool = AtomicBool::new(false);
-static LOGGED_PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -20,31 +34,8 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
-static NEXT_SHARED_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn update_shared(video_memory: Option<[u64; 4]>) {
-    let Some([_, _, sb, su]) = video_memory else { return };
-    let (shared_pressure, shared_critical) =
-        next_shared_pressure(SHARED_PRESSURED.load(Ordering::Relaxed), sb, su);
-    SHARED_PRESSURED.store(shared_pressure, Ordering::Relaxed);
-    SHARED_CRITICAL.store(shared_critical, Ordering::Relaxed);
-    if sb > 0 {
-        HEADROOM.fetch_min(sb.saturating_sub(su), Ordering::Relaxed);
-    }
-}
-
-fn sample_shared(now: u64) {
-    let next = NEXT_SHARED_SAMPLE.load(Ordering::Relaxed);
-    if now >= next
-        && NEXT_SHARED_SAMPLE
-            .compare_exchange(next, now.saturating_add(100), Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-    {
-        update_shared(crate::host::host().and_then(|h| h.video_memory()));
-    }
-}
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
@@ -102,9 +93,8 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    sample_shared(now);
-    if !bake && SHARED_CRITICAL.load(Ordering::Relaxed) {
-        return false;
+    if !on() {
+        return true;
     }
     has_upload_reserve(sample_commit(now), bake)
 }
@@ -113,15 +103,11 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 /// (reusing existing free ranges in already-committed pool blocks stays open
 /// whenever `admit_texture_pass` is true).
 pub(crate) fn allow_staging_growth(bake: bool) -> bool {
+    if !on() {
+        return true;
+    }
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
-        return false;
-    }
-    sample_shared(now);
-    if !bake
-        && (SHARED_CRITICAL.load(Ordering::Relaxed)
-            || (compact_host_ram() && SHARED_PRESSURED.load(Ordering::Relaxed)))
-    {
         return false;
     }
     has_growth_reserve(sample_commit(now), bake)
@@ -129,92 +115,38 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
 
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
-    *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+    *LIMITED.get_or_init(|| {
+        on() && (std::env::var_os("VICTORY_RESIDENCY_LIMITED").is_some_and(|v| v == "1")
+            || memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+    })
 }
 
-/// Hosts with <= 16 GiB physical RAM (whose WDDM Shared GPU Memory cap is
-/// ~8 GiB regardless of pagefile size).
-pub(crate) fn compact_host_ram() -> bool {
-    static COMPACT: OnceLock<bool> = OnceLock::new();
-    *COMPACT.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 18 * GIB))
-}
-
-fn next_pressure_for(was: bool, physical: u64, commit: u64, compact: bool) -> bool {
-    if compact {
-        // On <= 18 GiB RAM hosts, Windows keeps active working sets near physical RAM
-        // while a large pagefile handles commit and WDDM NON_LOCAL is tracked separately
-        // by `next_shared_pressure`. Only signal RAM pressure on low commit or critically
-        // low physical headroom.
-        if was {
-            physical < 512 * MIB || commit < 4 * GIB
-        } else {
-            physical <= 256 * MIB || commit <= 3 * GIB
-        }
-    } else if was {
+fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    if was {
         physical < 5 * GIB || commit < 6 * GIB
     } else {
         physical <= 3 * GIB || commit <= 4 * GIB
     }
 }
 
-#[cfg(test)]
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    next_pressure_for(was, physical, commit, false)
-}
-
-/// Evaluates WDDM Shared GPU Memory (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`)
-/// pressure and critical state with hysteresis.
-fn next_shared_pressure(was: bool, budget: u64, used: u64) -> (bool, bool) {
-    if budget == 0 {
-        return (false, false);
-    }
-    let remaining = budget.saturating_sub(used);
-    let pct_ge = |p: u128| u128::from(used) * 100 >= u128::from(budget) * p;
-    let critical = pct_ge(85) || (budget >= 4 * GIB && remaining < GIB);
-    let pressured = if critical {
-        true
-    } else if was {
-        pct_ge(60) || (budget >= 4 * GIB && remaining < 2560 * MIB)
-    } else {
-        pct_ge(70) || (budget >= 4 * GIB && remaining < 2 * GIB)
-    };
-    (pressured, critical)
-}
-
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
-pub(crate) fn refresh(video_memory: Option<[u64; 4]>) {
+pub(crate) fn refresh() {
+    if !on() {
+        return;
+    }
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
-    let shared_avail = video_memory.and_then(|[_, _, sb, su]| (sb > 0).then(|| sb.saturating_sub(su)));
-    HEADROOM.store(physical.min(commit).min(shared_avail.unwrap_or(u64::MAX)), Ordering::Relaxed);
-
-    let was_ram = PRESSURED.load(Ordering::Relaxed);
-    let was_shared = SHARED_PRESSURED.load(Ordering::Relaxed);
-
-    let ram_pressure = next_pressure_for(was_ram, physical, commit, compact_host_ram());
-    let (shared_pressure, shared_critical) = match video_memory {
-        Some([_, _, sb, su]) => next_shared_pressure(was_shared, sb, su),
-        None => (false, false),
-    };
-    PRESSURED.store(ram_pressure, Ordering::Relaxed);
-    SHARED_PRESSURED.store(shared_pressure, Ordering::Relaxed);
-    SHARED_CRITICAL.store(shared_critical, Ordering::Relaxed);
-
-    let now_pressured = ram_pressure || shared_pressure;
-    if now_pressured != LOGGED_PRESSURED.swap(now_pressured, Ordering::Relaxed) {
-        let [vram_budget_mib, vram_used_mib, shared_gpu_budget_mib, shared_gpu_used_mib] =
-            video_memory.unwrap_or_default().map(|b| b >> 20);
-        if now_pressured {
+    HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    let was = pressured();
+    let pressure = next_pressure(was, physical, commit);
+    if pressure != was {
+        PRESSURED.store(pressure, Ordering::Relaxed);
+        if pressure {
             tracing::warn!(
                 pid = std::process::id(),
                 frame = crate::frame::current(),
                 physical_free_mib = physical >> 20,
                 available_commit_mib = commit >> 20,
-                vram_used_mib,
-                vram_budget_mib,
-                shared_gpu_used_mib,
-                shared_gpu_budget_mib,
-                shared_critical,
                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
@@ -222,15 +154,7 @@ pub(crate) fn refresh(video_memory: Option<[u64; 4]>) {
                 "host memory pressure: limiting texture prefetch and idle upload storage"
             );
         } else {
-            tracing::info!(
-                physical_free_mib = physical >> 20,
-                available_commit_mib = commit >> 20,
-                vram_used_mib,
-                vram_budget_mib,
-                shared_gpu_used_mib,
-                shared_gpu_budget_mib,
-                "host memory pressure cleared"
-            );
+            tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
         }
     }
 }
@@ -240,40 +164,25 @@ pub(crate) fn headroom() -> Option<u64> {
     (bytes != u64::MAX).then_some(bytes)
 }
 
-pub(crate) fn shared_pressured() -> bool {
-    SHARED_PRESSURED.load(Ordering::Relaxed)
-}
-
 pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed) || SHARED_PRESSURED.load(Ordering::Relaxed)
+    PRESSURED.load(Ordering::Relaxed)
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB), WDDM Shared GPU
-/// Memory is critical, or an allocation just failed with `E_OUTOFMEMORY`,
-/// requiring emergency throttling.
+/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
+/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
-    let now = crate::host::coarse_ms();
-    if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB {
-        return true;
+    if !on() {
+        return false;
     }
-    sample_shared(now);
-    SHARED_CRITICAL.load(Ordering::Relaxed)
+    let now = crate::host::coarse_ms();
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
-pub(crate) fn prefetch_limit(
-    bytes: u64,
-    pressure: bool,
-    critical: bool,
-    limited: bool,
-    compact: bool,
-    staging: u64,
-) -> u64 {
+pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
     if critical {
-        bytes.min(if compact { 8 << 20 } else { 16 << 20 })
-    } else if compact && (pressure || staging >= 256 * MIB) {
-        bytes.min(32 << 20)
+        bytes.min(16 << 20)
     } else if pressure || (limited && staging >= GIB) {
         bytes.min(64 << 20)
     } else {
@@ -311,50 +220,14 @@ mod tests {
     }
 
     #[test]
-    fn compact_ram_pressure_tracks_commit_and_low_physical_floor() {
-        // 3 GiB physical free with ample commit does not falsely trigger on 16 GiB RAM.
-        assert!(!next_pressure_for(false, 3 * GIB, 20 * GIB, true));
-        assert!(!next_pressure_for(false, 257 * MIB, 3 * GIB + 1, true));
-        // Enters on low physical (<= 256 MiB) or low commit (<= 3 GiB).
-        assert!(next_pressure_for(false, 256 * MIB, 20 * GIB, true));
-        assert!(next_pressure_for(false, 3 * GIB, 3 * GIB, true));
-        // Hysteresis keeps pressure until both physical >= 512 MiB and commit >= 4 GiB.
-        assert!(next_pressure_for(true, 450 * MIB, 20 * GIB, true));
-        assert!(next_pressure_for(true, 2 * GIB, 3900 * MIB, true));
-        assert!(!next_pressure_for(true, 512 * MIB, 4 * GIB, true));
-    }
-
-    #[test]
-    fn shared_gpu_pressure_tracks_8_gib_budget_with_hysteresis() {
-        let budget = 8 * GIB;
-        assert_eq!(next_shared_pressure(false, 0, 100), (false, false));
-        // Below 70% (< 5.6 GiB) and >= 2 GiB free: normal
-        assert_eq!(next_shared_pressure(false, budget, 5 * GIB), (false, false));
-        // 70% of 8 GiB = 5735 MiB: enters pressure, not critical
-        assert_eq!(next_shared_pressure(false, budget, 5800 * MIB), (true, false));
-        // Hysteresis keeps pressure at 62% / 3 GiB remaining
-        assert_eq!(next_shared_pressure(true, budget, 5 * GIB), (true, false));
-        // Recovers below 60% (< 4.8 GiB) and >= 2560 MiB remaining
-        assert_eq!(next_shared_pressure(true, budget, 4500 * MIB), (false, false));
-        // Critical at >= 85% (6964 MiB) or < 1 GiB remaining
-        assert_eq!(next_shared_pressure(false, budget, 7 * GIB), (true, true));
-        assert_eq!(next_shared_pressure(true, budget, 7000 * MIB), (true, true));
-    }
-
-    #[test]
     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, false, GIB), 64 << 20);
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, false, GIB - 1), 512 << 20);
-        assert_eq!(prefetch_limit(512 << 20, false, false, false, false, 2 * GIB), 512 << 20);
-        assert_eq!(prefetch_limit(0, true, true, false, false, 0), 0);
-        assert_eq!(prefetch_limit(8 << 20, true, true, false, false, 0), 8 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, false, false, false, 0), 64 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, true, false, false, 0), 16 << 20);
-        assert_eq!(prefetch_limit(192 << 20, false, false, false, false, 0), 192 << 20);
-        // Compact host (16 GiB RAM) caps earlier and tighter.
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, true, 256 * MIB - 1), 512 << 20);
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, true, 256 * MIB), 32 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, false, true, true, 0), 32 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, true, true, true, 0), 8 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1), 512 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, false, 2 * GIB), 512 << 20);
+        assert_eq!(prefetch_limit(0, true, true, false, 0), 0);
+        assert_eq!(prefetch_limit(8 << 20, true, true, false, 0), 8 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
+        assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
     }
 }

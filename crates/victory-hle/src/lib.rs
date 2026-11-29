@@ -13,9 +13,39 @@
 
 mod host;
 mod image_watch;
+#[cfg(windows)]
+mod title_pump;
+#[cfg(windows)]
+mod title_stream;
+/// What the title's texture level pump and its job list maker call first
+/// (`victory_loader::stream_pump`), by the switches.
+#[cfg(windows)]
+pub use title_pump::asked as title_pump_asked;
+#[cfg(windows)]
+mod title_settings;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod title_cheats;
+/// What the title's settings update calls first when the overlay's menu may
+/// change its quality levels (`victory_loader::settings_hook`).
+#[cfg(windows)]
+pub use title_settings::update_hook as title_settings_update_hook;
+
+/// What the title's task-queue function calls first
+/// (`victory_loader::queue_hook`): the Cheats tab's call-in on threads with
+/// the game's queues. Must not unwind.
+#[cfg(windows)]
+pub extern "system" fn title_queue_hook(phase: i32, closure: usize) {
+    #[cfg(target_arch = "x86_64")]
+    title_cheats::queue_point(phase, closure);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (phase, closure);
+}
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
+pub use victory_gpu::frames_begun;
 
+pub mod bink;
+pub mod bvh_probe;
 pub mod modules;
 mod registry;
 pub mod runtime;
@@ -28,6 +58,9 @@ pub use victory_gpu::replay;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
+/// Renderer port #2's switch and marks, for the launcher.
+#[cfg(windows)]
+pub use victory_gpu::port_descriptors;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
