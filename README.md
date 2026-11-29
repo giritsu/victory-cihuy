@@ -125,12 +125,14 @@ All runs below are logged in-world (`>= 3,000` draws/frame) with `-Panel -NoRayT
    ```
 
 5. **Ready-to-run Windows shortcuts** in `out/` (interactive menu + single-click presets):
-   - `out\Play-Wadaw.cmd` — Interactive mode selector (`1`–`8`).
+   - `out\Play-Wadaw.cmd` — Interactive mode selector (`1`–`10`).
    - `out\Play-Wadaw-Release-MaxFPS.cmd` — Series X (`-Fsr3 performance -Quality perf -Cbv`, no FrameGen).
+   - `out\Play-Wadaw-Release-SeriesX-UltraFPS.cmd` — Series X (`-Fsr3 performance -Quality low -Cbv`, no FrameGen).
    - `out\Play-Wadaw-Release-SeriesS-MaxFPS.cmd` — Series S (`-Quality perf -Cbv`, no FrameGen).
-   - `out\Play-Wadaw-Release-SeriesS-UltraFPS.cmd` / `out\Play-Wadaw-Release-SeriesX-UltraFPS.cmd` — `-Quality low -Cbv` presets.
-   - `out\Play-Wadaw-Release-FSR3-Perf.cmd` / `out\Play-Wadaw-Release-FSR3-Perf-FG.cmd` — FSR 3.1 Performance with or without FrameGen.
-   - `out\Play-Wadaw-Release-NoRT.cmd`, `Play-Wadaw-Release-NoRT-Scale05.cmd`, `Play-Wadaw-Release-Display1080.cmd`, `Play-Wadaw-Release-RT.cmd`, and `Play-Wadaw-Diag-*.cmd`.
+   - `out\Play-Wadaw-Release-SeriesS-UltraFPS.cmd` — Series S (`-Quality low -Cbv`, no FrameGen).
+   - `out\Play-Wadaw-Release-FSR3-Perf-FG.cmd` — Series X FSR 3.1 Performance + Perf Quality + CBV + FrameGen.
+   - `out\Play-Wadaw-Release-NoRT.cmd`, `Play-Wadaw-Release-NoRT-Scale05.cmd`, `Play-Wadaw-Release-RT.cmd`.
+   - `out\Play-Wadaw-Diag-NoRT.cmd`, `out\Play-Wadaw-Diag-SeriesS.cmd` — Diagnostics telemetry builds.
 
 ---
 
