@@ -11117,6 +11117,11 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
     }
 }
 
+fn count_occluded() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COUNT_OCCLUDED").is_some_and(|v| v == "1"))
+}
+
 struct Meter {
     last_present: windows::core::HRESULT,
     since: std::time::Instant,
@@ -11967,14 +11972,21 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");
-            if status == windows::Win32::Foundation::S_OK {
+            let metered_status = if status == windows::Win32::Foundation::DXGI_STATUS_OCCLUDED
+                && count_occluded()
+            {
+                windows::Win32::Foundation::S_OK
+            } else {
+                status
+            };
+            if metered_status == windows::Win32::Foundation::S_OK {
                 if let Some(fg) = p.framegen.as_mut() {
                     fg.after_present(&p.swap_chain, generated);
                     p.panel.set_generation(fg.rate());
                 }
                 p.panel.frame(p.meter.line_due());
             }
-            let presented = p.meter.record_present(p.hwnd, status);
+            let presented = p.meter.record_present(p.hwnd, metered_status);
             showing.end();
             if !presented { return None; }
             #[cfg(feature = "diagnostics")]
