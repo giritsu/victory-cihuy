@@ -66,7 +66,14 @@ pub(crate) const FLOOR: u64 = 4 << 30;
 
 fn floor() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
-    *BYTES.get_or_init(|| mib_setting("VICTORY_COMMIT_FLOOR_MB", FLOOR))
+    *BYTES.get_or_init(|| {
+        let default = if crate::residency::compact_host_ram() {
+            3072 * MIB
+        } else {
+            FLOOR
+        };
+        mib_setting("VICTORY_COMMIT_FLOOR_MB", default)
+    })
 }
 
 /// The valve lets go again only this far above the floor: a value near the
@@ -125,14 +132,17 @@ pub(crate) fn headroom() -> Option<u64> {
     (left != u64::MAX).then_some(left)
 }
 
-/// Under [`LOW`]: the caches of the card's memory keep less.
+/// Under [`LOW`] (or on compact `<= 18 GiB` hosts): the caches of the card's
+/// memory keep less.
 pub(crate) fn low() -> bool {
-    on() && LOW_NOW.load(Relaxed)
+    on() && (LOW_NOW.load(Relaxed) || crate::residency::compact_host_ram())
 }
 
 /// Under the floor: everything that can be made again goes ([`valve`]).
 pub(crate) fn pressed() -> bool {
-    on() && PRESSED.load(Relaxed)
+    on()
+        && (PRESSED.load(Relaxed)
+            || (crate::residency::compact_host_ram() && crate::residency::critical_commit()))
 }
 
 /// The longest a cache of the card's memory keeps something idle, in

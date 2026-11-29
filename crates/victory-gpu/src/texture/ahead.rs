@@ -151,7 +151,13 @@ static OUT: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 
 /// The bytes on their way at most ([`MOST`]).
 fn most() -> u64 {
-    if crate::residency::limited_host_ram() { 32 << 20 } else { MOST }
+    if crate::residency::compact_host_ram() {
+        16 << 20
+    } else if crate::residency::limited_host_ram() {
+        32 << 20
+    } else {
+        MOST
+    }
 }
 
 /// Whether [`take`] turns down every texture now for the bytes on their way.

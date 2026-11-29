@@ -666,7 +666,12 @@ fn sweep() {
     let last = LAST.load(Ordering::Relaxed);
     // (`VICTORY_VRAM_POLICY`: at once, at most ten times a second, when the
     // system says it changed the card's budget, `crate::vram::watch`.)
-    let due = now >= last + 1000 || (now >= last + 100 && crate::vram::budget_changed());
+    let cadence = if crate::residency::compact_host_ram() && crate::residency::pressured() {
+        250
+    } else {
+        1000
+    };
+    let due = now >= last + cadence || (now >= last + 100 && crate::vram::budget_changed());
     if !due
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
@@ -676,9 +681,21 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
-    crate::residency::refresh();
+    let memory = host().and_then(|h| {
+        if crate::vram::on()
+            && let Some(adapter) = &h.adapter
+        {
+            crate::vram::watch(adapter);
+        }
+        h.video_memory()
+    });
+    crate::residency::refresh(memory);
     if crate::residency::pressured() {
         trim_spare_chunks();
+        if crate::residency::critical_commit() {
+            trim_batch_buffers();
+            preludes::trim(FINISHED.load(Ordering::Acquire));
+        }
     }
     // Under the commit floor (`crate::commit`): the spare things this module
     // keeps go too. (The windows, staging buffers and host textures go by
@@ -689,14 +706,6 @@ fn sweep() {
         trim_spare_chunks();
         trim_batch_buffers();
         preludes::trim(FINISHED.load(Ordering::Acquire));
-    });
-    let memory = host().and_then(|h| {
-        if crate::vram::on()
-            && let Some(adapter) = &h.adapter
-        {
-            crate::vram::watch(adapter);
-        }
-        h.video_memory()
     });
     crate::pool::room(memory);
     crate::vram::tick(memory);
@@ -780,7 +789,13 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
+        let default = if crate::residency::compact_host_ram() {
+            8
+        } else if crate::residency::limited_host_ram() {
+            16
+        } else {
+            64
+        };
         std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     })
 }
